@@ -26,7 +26,13 @@ async fn test_internal_by_hash_auth_and_validation() {
         .header("Remote-User", "lumen")
         .body(Body::from(payload.as_slice()))
         .unwrap();
-    assert!(app.clone().oneshot(put).await.unwrap().status().is_success());
+    assert!(app
+        .clone()
+        .oneshot(put)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
 
     // 1. Sem token -> 401
     let req_no_auth = Request::builder()
@@ -57,7 +63,10 @@ async fn test_internal_by_hash_auth_and_validation() {
     let req_no_user = Request::builder()
         .method("GET")
         .uri(format!("/api/internal/files/by-hash/{hash}"))
-        .header("Authorization", format!("Bearer {}", config.internal_api_token))
+        .header(
+            "Authorization",
+            format!("Bearer {}", config.internal_api_token),
+        )
         .body(Body::empty())
         .unwrap();
     assert_eq!(
@@ -69,7 +78,10 @@ async fn test_internal_by_hash_auth_and_validation() {
     let req_bad_user = Request::builder()
         .method("GET")
         .uri(format!("/api/internal/files/by-hash/{hash}"))
-        .header("Authorization", format!("Bearer {}", config.internal_api_token))
+        .header(
+            "Authorization",
+            format!("Bearer {}", config.internal_api_token),
+        )
         .header("X-User", "../root")
         .body(Body::empty())
         .unwrap();
@@ -111,13 +123,22 @@ async fn test_internal_by_hash_full_and_partial_range_and_move() {
         .header("Remote-User", "lumen")
         .body(Body::from(payload.as_slice()))
         .unwrap();
-    assert!(app.clone().oneshot(put).await.unwrap().status().is_success());
+    assert!(app
+        .clone()
+        .oneshot(put)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
 
     // 1. 200 OK com Accept-Ranges: bytes
     let req_full = Request::builder()
         .method("GET")
         .uri(format!("/api/internal/files/by-hash/{hash}"))
-        .header("Authorization", format!("Bearer {}", config.internal_api_token))
+        .header(
+            "Authorization",
+            format!("Bearer {}", config.internal_api_token),
+        )
         .header("X-User", "lumen")
         .body(Body::empty())
         .unwrap();
@@ -137,7 +158,10 @@ async fn test_internal_by_hash_full_and_partial_range_and_move() {
     let req_range = Request::builder()
         .method("GET")
         .uri(format!("/api/internal/files/by-hash/{hash}"))
-        .header("Authorization", format!("Bearer {}", config.internal_api_token))
+        .header(
+            "Authorization",
+            format!("Bearer {}", config.internal_api_token),
+        )
         .header("X-User", "lumen")
         .header("Range", "bytes=4-13")
         .body(Body::empty())
@@ -158,7 +182,10 @@ async fn test_internal_by_hash_full_and_partial_range_and_move() {
     let req_maria = Request::builder()
         .method("GET")
         .uri(format!("/api/internal/files/by-hash/{hash}"))
-        .header("Authorization", format!("Bearer {}", config.internal_api_token))
+        .header(
+            "Authorization",
+            format!("Bearer {}", config.internal_api_token),
+        )
         .header("X-User", "maria")
         .body(Body::empty())
         .unwrap();
@@ -180,7 +207,10 @@ async fn test_internal_by_hash_full_and_partial_range_and_move() {
     let req_after_mv = Request::builder()
         .method("GET")
         .uri(format!("/api/internal/files/by-hash/{hash}"))
-        .header("Authorization", format!("Bearer {}", config.internal_api_token))
+        .header(
+            "Authorization",
+            format!("Bearer {}", config.internal_api_token),
+        )
         .header("X-User", "lumen")
         .header("Range", "bytes=10-15")
         .body(Body::empty())
@@ -188,7 +218,10 @@ async fn test_internal_by_hash_full_and_partial_range_and_move() {
     let res_after_mv = app.clone().oneshot(req_after_mv).await.unwrap();
     assert_eq!(res_after_mv.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
-        to_bytes(res_after_mv.into_body(), 1024).await.unwrap().as_ref(),
+        to_bytes(res_after_mv.into_body(), 1024)
+            .await
+            .unwrap()
+            .as_ref(),
         b"ABCDEF"
     );
 }
@@ -214,26 +247,41 @@ async fn test_internal_by_hash_shared_folder_and_multiuser_dedup() {
         .header("Remote-User", "lumen")
         .body(Body::from(shared_payload.as_slice()))
         .unwrap();
-    assert!(app.clone().oneshot(put_shared).await.unwrap().status().is_success());
+    assert!(app
+        .clone()
+        .oneshot(put_shared)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
 
     let req_maria_shared = Request::builder()
         .method("GET")
         .uri(format!("/api/internal/files/by-hash/{shared_hash}"))
-        .header("Authorization", format!("Bearer {}", config.internal_api_token))
+        .header(
+            "Authorization",
+            format!("Bearer {}", config.internal_api_token),
+        )
         .header("X-User", "maria")
         .body(Body::empty())
         .unwrap();
     let res_maria_shared = app.clone().oneshot(req_maria_shared).await.unwrap();
     assert_eq!(res_maria_shared.status(), StatusCode::OK);
     assert_eq!(
-        to_bytes(res_maria_shared.into_body(), 1024).await.unwrap().as_ref(),
+        to_bytes(res_maria_shared.into_body(), 1024)
+            .await
+            .unwrap()
+            .as_ref(),
         shared_payload
     );
 
     let req_estranha = Request::builder()
         .method("GET")
         .uri(format!("/api/internal/files/by-hash/{shared_hash}"))
-        .header("Authorization", format!("Bearer {}", config.internal_api_token))
+        .header(
+            "Authorization",
+            format!("Bearer {}", config.internal_api_token),
+        )
         .header("X-User", "estranha")
         .body(Body::empty())
         .unwrap();
@@ -251,7 +299,13 @@ async fn test_internal_by_hash_shared_folder_and_multiuser_dedup() {
         .header("Remote-User", "lumen")
         .body(Body::from(dup_payload.as_slice()))
         .unwrap();
-    assert!(app.clone().oneshot(put_lumen).await.unwrap().status().is_success());
+    assert!(app
+        .clone()
+        .oneshot(put_lumen)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
 
     let put_maria = Request::builder()
         .method("PUT")
@@ -259,7 +313,13 @@ async fn test_internal_by_hash_shared_folder_and_multiuser_dedup() {
         .header("Remote-User", "maria")
         .body(Body::from(dup_payload.as_slice()))
         .unwrap();
-    assert!(app.clone().oneshot(put_maria).await.unwrap().status().is_success());
+    assert!(app
+        .clone()
+        .oneshot(put_maria)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
 
     let del_lumen = Request::builder()
         .method("DELETE")
@@ -267,19 +327,31 @@ async fn test_internal_by_hash_shared_folder_and_multiuser_dedup() {
         .header("Remote-User", "lumen")
         .body(Body::empty())
         .unwrap();
-    assert!(app.clone().oneshot(del_lumen).await.unwrap().status().is_success());
+    assert!(app
+        .clone()
+        .oneshot(del_lumen)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
 
     let req_maria_dup = Request::builder()
         .method("GET")
         .uri(format!("/api/internal/files/by-hash/{dup_hash}"))
-        .header("Authorization", format!("Bearer {}", config.internal_api_token))
+        .header(
+            "Authorization",
+            format!("Bearer {}", config.internal_api_token),
+        )
         .header("X-User", "maria")
         .body(Body::empty())
         .unwrap();
     let res_maria_dup = app.clone().oneshot(req_maria_dup).await.unwrap();
     assert_eq!(res_maria_dup.status(), StatusCode::OK);
     assert_eq!(
-        to_bytes(res_maria_dup.into_body(), 1024).await.unwrap().as_ref(),
+        to_bytes(res_maria_dup.into_body(), 1024)
+            .await
+            .unwrap()
+            .as_ref(),
         dup_payload
     );
 }

@@ -8,6 +8,7 @@ pub struct Config {
     pub fuxico_base_url: String,
     pub fuxico_api_token: String,
     pub mocambo_internal_url: String,
+    pub internal_api_token: String,
     pub trusted_proxy_cidrs: Vec<String>,
     pub require_auth: bool,
 }
@@ -33,6 +34,7 @@ impl Config {
             fuxico_base_url: "https://2lp.in".to_string(),
             fuxico_api_token: String::new(),
             mocambo_internal_url: "http://127.0.0.1:8080".to_string(),
+            internal_api_token: "test-internal-token".to_string(),
             trusted_proxy_cidrs: default_trusted_proxy_cidrs(),
             require_auth: false,
         };
@@ -57,6 +59,7 @@ impl Config {
         let fuxico_api_token = std::env::var("MOCAMBO_FUXICO_API_TOKEN").unwrap_or_default();
         let mocambo_internal_url = std::env::var("MOCAMBO_INTERNAL_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
+        let internal_api_token = std::env::var("MOCAMBO_INTERNAL_API_TOKEN").unwrap_or_default();
         let trusted_proxy_cidrs = std::env::var("MOCAMBO_TRUSTED_PROXY_CIDRS")
             .ok()
             .map(|raw| {
@@ -83,6 +86,7 @@ impl Config {
             fuxico_base_url,
             fuxico_api_token,
             mocambo_internal_url,
+            internal_api_token,
             trusted_proxy_cidrs,
             require_auth,
         };

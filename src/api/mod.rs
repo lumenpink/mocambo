@@ -1,11 +1,11 @@
-use crate::auth::{extract_identity, PeerIp};
+use crate::auth::{extract_identity, is_valid_username, PeerIp};
 use crate::config::Config;
 use crate::db::{is_valid_share_slug, Database, SharePermission, ShareRecord};
 use crate::fuxico::{FuxicoClient, FuxicoShareRequest};
 use crate::webdav::SHARED_MOUNT_NAME;
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::header::{AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
@@ -16,6 +16,8 @@ use sha2::Digest;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_util::io::ReaderStream;
+use tower::ServiceExt;
+use tower_http::services::ServeFile;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -90,6 +92,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/shares", post(create_share_handler))
         .route("/api/shares/{token}", delete(revoke_share_handler))
         .route("/api/internal/stream/{token}", get(stream_share_handler))
+        .route(
+            "/api/internal/files/by-hash/{sha256}",
+            get(internal_stream_by_hash_handler),
+        )
         .route(
             "/api/shared-folders",
             get(list_shared_folders_handler).post(create_shared_folder_handler),
@@ -854,4 +860,122 @@ async fn grant_shared_folder_acl_handler(
         })),
     )
         .into_response()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn internal_stream_by_hash_handler(
+    State(state): State<AppState>,
+    Path(sha256): Path<String>,
+    req: Request,
+) -> Response {
+    let expected_token = state.config.internal_api_token.trim();
+    if expected_token.is_empty() {
+        return (StatusCode::UNAUTHORIZED, "Token interno não configurado").into_response();
+    }
+
+    let provided_token = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.strip_prefix("Bearer "))
+        .map(str::trim);
+
+    let Some(provided) = provided_token else {
+        return (StatusCode::UNAUTHORIZED, "Authorization Bearer obrigatório").into_response();
+    };
+
+    if !constant_time_eq(provided.as_bytes(), expected_token.as_bytes()) {
+        return (StatusCode::UNAUTHORIZED, "Token interno inválido").into_response();
+    }
+
+    let Some(user_id) = req
+        .headers()
+        .get("x-user")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (StatusCode::BAD_REQUEST, "Cabeçalho X-User obrigatório").into_response();
+    };
+
+    if !is_valid_username(user_id) {
+        return (StatusCode::BAD_REQUEST, "Cabeçalho X-User inválido").into_response();
+    }
+
+    let sha_clean = sha256.trim();
+    if sha_clean.is_empty()
+        || !sha_clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return (StatusCode::BAD_REQUEST, "Hash inválido").into_response();
+    }
+
+    let groups: Vec<String> = req
+        .headers()
+        .get("x-groups")
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let accessible_slugs: Vec<String> = state
+        .db
+        .list_accessible_shared_folders(user_id, &groups)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.slug)
+        .collect();
+
+    let file_rec = match state
+        .db
+        .get_accessible_file_by_hash(sha_clean, user_id, &accessible_slugs)
+    {
+        Ok(Some(rec)) => rec,
+        Ok(None) => return (StatusCode::NOT_FOUND, "Arquivo não encontrado").into_response(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Erro ao consultar banco de dados: {e}"),
+            )
+                .into_response()
+        }
+    };
+
+    let canon_root = match state.config.storage_dir.canonicalize() {
+        Ok(r) => r,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Storage inválido").into_response(),
+    };
+    let abs_path = state.config.resolve_physical_path(&file_rec.storage_path);
+    let canon_file = match abs_path.canonicalize() {
+        Ok(f) => f,
+        Err(_) => return (StatusCode::NOT_FOUND, "Arquivo físico não encontrado").into_response(),
+    };
+    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+        return (StatusCode::NOT_FOUND, "Arquivo físico inválido").into_response();
+    }
+
+    match ServeFile::new(&canon_file).oneshot(req).await {
+        Ok(res) => res.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Falha no streaming: {e}"),
+        )
+            .into_response(),
+    }
 }

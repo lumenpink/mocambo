@@ -299,6 +299,44 @@ impl Database {
         }
     }
 
+    pub fn get_accessible_file_by_hash(
+        &self,
+        hash: &str,
+        user_id: &str,
+        accessible_slugs: &[String],
+    ) -> Result<Option<FileRecord>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, user_id, storage_path, file_name, file_size, sha256, mime_type, source, original_path, created_at, mtime, analysis_status
+             FROM files WHERE sha256 = ?1",
+        )?;
+
+        let rows = stmt.query_map(params![hash], |row| {
+            Ok(FileRecord {
+                id: row.get(0)?,
+                user_id: row.get(1)?,
+                storage_path: row.get(2)?,
+                file_name: row.get(3)?,
+                file_size: row.get(4)?,
+                sha256: row.get(5)?,
+                mime_type: row.get(6)?,
+                source: row.get(7)?,
+                original_path: row.get(8)?,
+                created_at: row.get(9)?,
+                mtime: row.get(10)?,
+                analysis_status: row.get(11)?,
+            })
+        })?;
+
+        for row in rows {
+            let rec = row?;
+            if Self::is_storage_path_accessible(&rec.storage_path, user_id, accessible_slugs) {
+                return Ok(Some(rec));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn rename_file(
         &self,
         from_path: &str,
