@@ -35,6 +35,6 @@ Serviços internos da rede `infra_net` — começando pelo `gralha` — precisam
 
 ## 3. Critérios de Aceite DD-TDD
 
-- [ ] **Red Test:** `tests/internal_stream_by_hash_test.rs` validando `401` (sem token/token errado/token vazio), `400` (`X-User` ausente/inválido), `200`, `206 Partial Content` (`Range` + `Content-Range`), isolamento entre usuárias (`404`), acesso via pasta compartilhada, deduplicação multiusuária e preservação após `MOVE`.
-- [ ] **Green Implementation:** `Cargo.toml` (`tower-http/fs`), `src/config.rs`, `src/db/mod.rs` e `src/api/mod.rs`.
-- [ ] **Quality Gate:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` e testes aprovados.
+- [x] **Red Test:** `tests/internal_stream_by_hash_test.rs` validando `401` (sem token/token errado/token vazio), `400` (`X-User` ausente/inválido), `200`, `206 Partial Content` (`Range` + `Content-Range`), isolamento entre usuárias (`404`), acesso via pasta compartilhada, deduplicação multiusuária e preservação após `MOVE`.
+- [x] **Green Implementation:** `Cargo.toml` (`tower-http/fs`), `src/config.rs`, `src/db/mod.rs` e `src/api/mod.rs`.
+- [x] **Quality Gate:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` e testes aprovados.
