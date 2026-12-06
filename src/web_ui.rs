@@ -62,6 +62,7 @@ pub async fn list_files_handler(
                 .into_response()
         }
     };
+    let _ = state.config.pipelines.ensure_user_pipeline_dirs(&user_root);
 
     let req_path = query.path.unwrap_or_else(|| "/".to_string());
 

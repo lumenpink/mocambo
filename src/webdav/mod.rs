@@ -1,5 +1,6 @@
 use crate::db::{Database, SharePermission, ShareRecord};
 use crate::indexer::IndexerHandle;
+use crate::pipelines::PipelinesConfig;
 use dav_server::davpath::DavPath;
 use dav_server::fs::{
     DavDirEntry, DavFile, DavFileSystem, DavMetaData, DavProp, FsError, FsFuture, FsResult,
@@ -17,6 +18,7 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::SystemTime;
+use tokio::sync::Notify;
 
 pub const SHARED_MOUNT_NAME: &str = "Compartilhados";
 
@@ -134,6 +136,8 @@ pub struct UserScopedFs {
     groups: Vec<String>,
     fuxico: Option<Arc<crate::fuxico::FuxicoClient>>,
     indexer: Option<IndexerHandle>,
+    pipelines: Arc<PipelinesConfig>,
+    pipeline_notify: Arc<Notify>,
     source: Option<String>,
     original_path: Option<String>,
 }
@@ -148,6 +152,8 @@ impl UserScopedFs {
         groups: Vec<String>,
         fuxico: Option<Arc<crate::fuxico::FuxicoClient>>,
         indexer: Option<IndexerHandle>,
+        pipelines: Arc<PipelinesConfig>,
+        pipeline_notify: Arc<Notify>,
         source: Option<String>,
         original_path: Option<String>,
     ) -> Box<Self> {
@@ -161,8 +167,35 @@ impl UserScopedFs {
             groups,
             fuxico,
             indexer,
+            pipelines,
+            pipeline_notify,
             source,
             original_path,
+        })
+    }
+
+    fn is_protected_pipeline_target(&self, target: &ResolvedTarget) -> bool {
+        if let ResolvedTarget::UserPath { canonical, .. } = target {
+            let prefix = format!("users/{}/", self.user_id);
+            if let Some(rel) = canonical.strip_prefix(&prefix) {
+                return self.pipelines.is_protected_dav_path(rel);
+            }
+        }
+        false
+    }
+
+    fn wrap_write_file(&self, inner: Box<dyn DavFile>, canonical_path: String) -> Box<dyn DavFile> {
+        Box::new(InterceptingFile {
+            inner,
+            db: self.db.clone(),
+            storage_dir: self.storage_dir.clone(),
+            canonical_path,
+            user_id: self.user_id.clone(),
+            indexer: self.indexer.clone(),
+            pipelines: self.pipelines.clone(),
+            pipeline_notify: self.pipeline_notify.clone(),
+            source: self.source.clone(),
+            original_path: self.original_path.clone(),
         })
     }
 
@@ -296,16 +329,7 @@ impl DavFileSystem for UserScopedFs {
                 } => {
                     let file = self.user_local_fs.open(&sub_path, options).await?;
                     if is_write {
-                        Ok(Box::new(InterceptingFile {
-                            inner: file,
-                            db: self.db.clone(),
-                            storage_dir: self.storage_dir.clone(),
-                            canonical_path: canonical,
-                            user_id: self.user_id.clone(),
-                            indexer: self.indexer.clone(),
-                            source: self.source.clone(),
-                            original_path: self.original_path.clone(),
-                        }) as Box<dyn DavFile>)
+                        Ok(self.wrap_write_file(file, canonical))
                     } else {
                         Ok(file)
                     }
@@ -323,16 +347,7 @@ impl DavFileSystem for UserScopedFs {
                     let shared_fs = self.shared_local_fs(&slug);
                     let file = shared_fs.open(&sub_path, options).await?;
                     if is_write {
-                        Ok(Box::new(InterceptingFile {
-                            inner: file,
-                            db: self.db.clone(),
-                            storage_dir: self.storage_dir.clone(),
-                            canonical_path: canonical,
-                            user_id: self.user_id.clone(),
-                            indexer: self.indexer.clone(),
-                            source: self.source.clone(),
-                            original_path: self.original_path.clone(),
-                        }) as Box<dyn DavFile>)
+                        Ok(self.wrap_write_file(file, canonical))
                     } else {
                         Ok(file)
                     }
@@ -437,7 +452,10 @@ impl DavFileSystem for UserScopedFs {
     fn remove_dir<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
         async move {
             let target = self.resolve(path)?;
-            if !target.is_writable() || target.is_protected_root() {
+            if !target.is_writable()
+                || target.is_protected_root()
+                || self.is_protected_pipeline_target(&target)
+            {
                 return Err(FsError::Forbidden);
             }
             let canonical = match &target {
@@ -510,6 +528,8 @@ impl DavFileSystem for UserScopedFs {
                 || !dst.is_writable()
                 || src.is_protected_root()
                 || dst.is_protected_root()
+                || self.is_protected_pipeline_target(&src)
+                || self.is_protected_pipeline_target(&dst)
             {
                 return Err(FsError::Forbidden);
             }
@@ -570,7 +590,26 @@ impl DavFileSystem for UserScopedFs {
 
             let dst_phys = self.storage_dir.join(&to_canon);
             if dst_phys.is_file() {
-                if let Some(indexer) = &self.indexer {
+                if self.pipelines.is_pipeline_inbox_path(&to_canon) {
+                    let _ = self.db.remove_path_or_prefix(&to_canon);
+                    if let Some((rule, user_id, file_name)) =
+                        self.pipelines.match_rule_for_canonical_path(&to_canon)
+                    {
+                        if let Some((total_size, hash)) = compute_size_and_sha256(&dst_phys) {
+                            if total_size > 0 {
+                                let _ = self.db.enqueue_pipeline_job(
+                                    &rule.id,
+                                    &user_id,
+                                    &to_canon,
+                                    &file_name,
+                                    &hash,
+                                    rule.max_attempts as i64,
+                                );
+                                self.pipeline_notify.notify_one();
+                            }
+                        }
+                    }
+                } else if let Some(indexer) = &self.indexer {
                     indexer.enqueue(crate::indexer::IndexTask {
                         storage_path: to_canon.clone(),
                         rel_path: PathBuf::from(&to_canon),
@@ -708,6 +747,8 @@ pub struct InterceptingFile {
     canonical_path: String,
     user_id: String,
     indexer: Option<IndexerHandle>,
+    pipelines: Arc<PipelinesConfig>,
+    pipeline_notify: Arc<Notify>,
     source: Option<String>,
     original_path: Option<String>,
 }
@@ -747,19 +788,27 @@ impl DavFile for InterceptingFile {
             self.inner.flush().await?;
             let full_path = self.storage_dir.join(&self.canonical_path);
             if full_path.is_file() {
-                if let Ok(file) = File::open(&full_path) {
-                    let mut reader = BufReader::new(file);
-                    let mut hasher = Sha256::new();
-                    let mut buffer = [0u8; 8192];
-                    let mut total_size = 0i64;
-                    while let Ok(n) = reader.read(&mut buffer) {
-                        if n == 0 {
-                            break;
+                if let Some((total_size, hash)) = compute_size_and_sha256(&full_path) {
+                    if self.pipelines.is_pipeline_inbox_path(&self.canonical_path) {
+                        if total_size > 0 {
+                            if let Some((rule, user_id, file_name)) = self
+                                .pipelines
+                                .match_rule_for_canonical_path(&self.canonical_path)
+                            {
+                                let _ = self.db.enqueue_pipeline_job(
+                                    &rule.id,
+                                    &user_id,
+                                    &self.canonical_path,
+                                    &file_name,
+                                    &hash,
+                                    rule.max_attempts as i64,
+                                );
+                                self.pipeline_notify.notify_one();
+                            }
                         }
-                        hasher.update(&buffer[..n]);
-                        total_size += n as i64;
+                        return Ok(());
                     }
-                    let hash = hex::encode(hasher.finalize());
+
                     let file_name = Path::new(&self.canonical_path)
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
@@ -822,4 +871,20 @@ impl DavFile for InterceptingFile {
         }
         .boxed()
     }
+}
+
+fn compute_size_and_sha256(path: &Path) -> Option<(i64, String)> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 8192];
+    let mut total_size = 0i64;
+    while let Ok(n) = reader.read(&mut buffer) {
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        total_size += n as i64;
+    }
+    Some((total_size, hex::encode(hasher.finalize())))
 }

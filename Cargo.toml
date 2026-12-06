@@ -1,6 +1,6 @@
 [package]
 name = "mocambo"
-version = "0.3.0-dev.105+20261206.ec15aa8"
+version = "0.3.0-dev.106+20261206.c7002e6"
 edition = "2021"
 authors = ["Lumen Pink <hi@lumen.pink>"]
 description = "Sovereign personal cloud storage, WebDAV engine, and smart offload"
@@ -26,7 +26,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 http = "1"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+toml = "0.8"
+tar = "0.4"
 
 [dev-dependencies]
 

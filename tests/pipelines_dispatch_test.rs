@@ -206,17 +206,28 @@ auto_create = true
         .header("Remote-User", "lumen")
         .body(Body::from(audio_bytes.as_slice()))
         .unwrap();
-    assert!(app.clone().oneshot(put_req).await.unwrap().status().is_success());
+    assert!(app
+        .clone()
+        .oneshot(put_req)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
 
     let done = wait_for_condition(|| !received_ingests.lock().unwrap().is_empty()).await;
-    assert!(done, "worker deve despachar ingest_ref para o mock do gralha");
+    assert!(
+        done,
+        "worker deve despachar ingest_ref para o mock do gralha"
+    );
 
-    let calls = received_ingests.lock().unwrap();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["user_id"], "lumen");
-    assert_eq!(calls[0]["sha256"], expected_sha);
-    assert_eq!(calls[0]["filename"], "aula01.mp3");
-    assert!(calls[0]["file_id"].as_i64().is_some());
+    {
+        let calls = received_ingests.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["user_id"], "lumen");
+        assert_eq!(calls[0]["sha256"], expected_sha);
+        assert_eq!(calls[0]["filename"], "aula01.mp3");
+        assert!(calls[0]["file_id"].as_i64().is_some());
+    }
 
     // Caixa de entrada vazia, arquivo arquivado em Gralha/acervo/
     let inbox_path = config.user_dir("lumen").join("Gralha/aula01.mp3");
@@ -228,14 +239,20 @@ auto_create = true
     let get_by_hash = Request::builder()
         .method("GET")
         .uri(format!("/api/internal/files/by-hash/{expected_sha}"))
-        .header("Authorization", format!("Bearer {}", config.internal_api_token))
+        .header(
+            "Authorization",
+            format!("Bearer {}", config.internal_api_token),
+        )
         .header("X-User", "lumen")
         .body(Body::empty())
         .unwrap();
     let stream_res = app.clone().oneshot(get_by_hash).await.unwrap();
     assert_eq!(stream_res.status(), StatusCode::OK);
     assert_eq!(
-        to_bytes(stream_res.into_body(), 1024).await.unwrap().as_ref(),
+        to_bytes(stream_res.into_body(), 1024)
+            .await
+            .unwrap()
+            .as_ref(),
         audio_bytes
     );
 }
@@ -254,19 +271,26 @@ async fn test_pipeline_transform_move_single_tar_retry_and_quarantine() {
             let retry_cnt = retry_clone.clone();
             async move {
                 let bytes = to_bytes(body, 1024 * 1024).await.unwrap();
-                *attempts.lock().unwrap().entry(q.filename.clone()).or_insert(0) += 1;
+                *attempts
+                    .lock()
+                    .unwrap()
+                    .entry(q.filename.clone())
+                    .or_insert(0) += 1;
 
                 if q.preset == "to-jpg" {
                     if q.filename.contains("corrompida") {
                         return (StatusCode::UNPROCESSABLE_ENTITY, "arquivo heic corrompido")
                             .into_response();
                     }
-                    if q.filename.contains("flaky")
-                        && retry_cnt.fetch_add(1, Ordering::SeqCst) == 0
+                    if q.filename.contains("flaky") && retry_cnt.fetch_add(1, Ordering::SeqCst) == 0
                     {
                         return (StatusCode::SERVICE_UNAVAILABLE, "ocupado").into_response();
                     }
-                    let stem = q.filename.rsplit_once('.').map(|(s, _)| s).unwrap_or(&q.filename);
+                    let stem = q
+                        .filename
+                        .rsplit_once('.')
+                        .map(|(s, _)| s)
+                        .unwrap_or(&q.filename);
                     let mut out = b"JPEG_CONVERTED:".to_vec();
                     out.extend_from_slice(&bytes);
                     return (
@@ -353,7 +377,13 @@ max_attempts = 3
                 b"junk_secret_token".to_vec()
             }))
             .unwrap();
-        assert!(app.clone().oneshot(put_junk).await.unwrap().status().is_success());
+        assert!(app
+            .clone()
+            .oneshot(put_junk)
+            .await
+            .unwrap()
+            .status()
+            .is_success());
     }
 
     // 2. Disparo via MOVE (Drive/foto.heic -> Talha/to-jpg/foto.heic)
@@ -363,7 +393,13 @@ max_attempts = 3
         .header("Remote-User", "lumen")
         .body(Body::from("HEIC_RAW_BYTES"))
         .unwrap();
-    assert!(app.clone().oneshot(put_drive).await.unwrap().status().is_success());
+    assert!(app
+        .clone()
+        .oneshot(put_drive)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
 
     let mv_to_pipeline = Request::builder()
         .method("MOVE")
@@ -402,7 +438,13 @@ max_attempts = 3
         .header("Remote-User", "lumen")
         .body(Body::from("HEIC_SECOND_VERSION"))
         .unwrap();
-    assert!(app.clone().oneshot(put_second).await.unwrap().status().is_success());
+    assert!(app
+        .clone()
+        .oneshot(put_second)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
     assert!(
         wait_for_condition(|| {
             std::fs::read_dir(lumen_root.join("Talha/to-jpg/saida"))
@@ -421,7 +463,13 @@ max_attempts = 3
         .header("Remote-User", "lumen")
         .body(Body::from("%PDF-1.4 fake"))
         .unwrap();
-    assert!(app.clone().oneshot(put_pdf).await.unwrap().status().is_success());
+    assert!(app
+        .clone()
+        .oneshot(put_pdf)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
 
     let page1 = lumen_root.join("Talha/pdf-to-jpg/saida/apostila/pagina_01.jpg");
     let page2 = lumen_root.join("Talha/pdf-to-jpg/saida/apostila/pagina_02.jpg");
@@ -443,7 +491,13 @@ max_attempts = 3
         .header("Remote-User", "lumen")
         .body(Body::from("bad-heic"))
         .unwrap();
-    assert!(app.clone().oneshot(put_err).await.unwrap().status().is_success());
+    assert!(app
+        .clone()
+        .oneshot(put_err)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
 
     let erro_file = lumen_root.join("Talha/to-jpg/erro/corrompida.heic");
     let erro_report = lumen_root.join("Talha/to-jpg/erro/corrompida.heic.erro.txt");
@@ -462,7 +516,13 @@ max_attempts = 3
         .header("Remote-User", "lumen")
         .body(Body::from("flaky-heic"))
         .unwrap();
-    assert!(app.clone().oneshot(put_flaky).await.unwrap().status().is_success());
+    assert!(app
+        .clone()
+        .oneshot(put_flaky)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
 
     let flaky_out = lumen_root.join("Talha/to-jpg/saida/flaky.jpg");
     assert!(

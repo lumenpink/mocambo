@@ -67,6 +67,23 @@ fn escape_like_prefix(prefix: &str) -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipelineJobRecord {
+    pub id: i64,
+    pub pipeline_id: String,
+    pub user_id: String,
+    pub source_path: String,
+    pub file_name: String,
+    pub sha256: String,
+    pub status: String,
+    pub attempts: i64,
+    pub max_attempts: i64,
+    pub next_run_at: i64,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileRecord {
     pub id: i64,
     pub user_id: String,
@@ -190,8 +207,33 @@ impl Database {
                  permission TEXT NOT NULL CHECK(permission IN ('ro', 'rw')),
                  PRIMARY KEY (slug, subject_type, subject_id),
                  FOREIGN KEY (slug) REFERENCES shared_folders(slug) ON DELETE CASCADE
-             );",
+             );
+
+             CREATE TABLE IF NOT EXISTS pipeline_jobs (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 pipeline_id TEXT NOT NULL,
+                 user_id TEXT NOT NULL,
+                 source_path TEXT NOT NULL,
+                 file_name TEXT NOT NULL,
+                 sha256 TEXT NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'pending',
+                 attempts INTEGER NOT NULL DEFAULT 0,
+                 max_attempts INTEGER NOT NULL DEFAULT 5,
+                 next_run_at INTEGER NOT NULL,
+                 last_error TEXT,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_pipeline_jobs_status_next
+                 ON pipeline_jobs(status, next_run_at);",
         )?;
+
+        // Recupera jobs que ficaram em 'processing' se o processo foi encerrado no meio
+        let _ = conn.execute(
+            "UPDATE pipeline_jobs SET status = 'pending' WHERE status = 'processing'",
+            [],
+        );
 
         // Migrações seguras e idempotentes para bases já existentes
         let _ = conn.execute("ALTER TABLE files ADD COLUMN source TEXT", []);
@@ -1062,5 +1104,192 @@ impl Database {
             return accessible_slugs.iter().any(|s| s == rest);
         }
         false
+    }
+
+    pub fn enqueue_pipeline_job(
+        &self,
+        pipeline_id: &str,
+        user_id: &str,
+        source_path: &str,
+        file_name: &str,
+        sha256: &str,
+        max_attempts: i64,
+    ) -> Result<i64, rusqlite::Error> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM pipeline_jobs
+                 WHERE pipeline_id = ?1 AND source_path = ?2 AND sha256 = ?3
+                   AND status IN ('pending', 'processing')
+                 LIMIT 1",
+                params![pipeline_id, source_path, sha256],
+                |row| row.get(0),
+            )
+            .ok();
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        conn.execute(
+            "INSERT INTO pipeline_jobs
+             (pipeline_id, user_id, source_path, file_name, sha256, status, attempts, max_attempts, next_run_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?7, ?7, ?7)",
+            params![
+                pipeline_id,
+                user_id,
+                source_path,
+                file_name,
+                sha256,
+                max_attempts.max(1),
+                now
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn claim_next_pipeline_job(
+        &self,
+        now_ms: i64,
+    ) -> Result<Option<PipelineJobRecord>, rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let row_opt = {
+            let mut stmt = tx.prepare(
+                "SELECT id, pipeline_id, user_id, source_path, file_name, sha256, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at
+                 FROM pipeline_jobs
+                 WHERE status = 'pending' AND next_run_at <= ?1
+                 ORDER BY id ASC
+                 LIMIT 1",
+            )?;
+            let mut rows = stmt.query(params![now_ms])?;
+            if let Some(row) = rows.next()? {
+                Some(PipelineJobRecord {
+                    id: row.get(0)?,
+                    pipeline_id: row.get(1)?,
+                    user_id: row.get(2)?,
+                    source_path: row.get(3)?,
+                    file_name: row.get(4)?,
+                    sha256: row.get(5)?,
+                    status: row.get(6)?,
+                    attempts: row.get(7)?,
+                    max_attempts: row.get(8)?,
+                    next_run_at: row.get(9)?,
+                    last_error: row.get(10)?,
+                    created_at: row.get(11)?,
+                    updated_at: row.get(12)?,
+                })
+            } else {
+                None
+            }
+        };
+
+        let Some(mut job) = row_opt else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        job.attempts += 1;
+        job.status = "processing".to_string();
+        job.updated_at = now_ms;
+        tx.execute(
+            "UPDATE pipeline_jobs SET status = 'processing', attempts = ?1, updated_at = ?2 WHERE id = ?3",
+            params![job.attempts, now_ms, job.id],
+        )?;
+        tx.commit()?;
+        Ok(Some(job))
+    }
+
+    pub fn update_pipeline_job_source_path(
+        &self,
+        job_id: i64,
+        new_source_path: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE pipeline_jobs SET source_path = ?1, updated_at = ?2 WHERE id = ?3",
+            params![new_source_path, now, job_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn complete_pipeline_job(&self, job_id: i64) -> Result<(), rusqlite::Error> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE pipeline_jobs SET status = 'completed', last_error = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now, job_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn retry_pipeline_job(
+        &self,
+        job_id: i64,
+        next_run_at: i64,
+        error: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE pipeline_jobs SET status = 'pending', next_run_at = ?1, last_error = ?2, updated_at = ?3 WHERE id = ?4",
+            params![next_run_at, error, now, job_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn fail_pipeline_job(&self, job_id: i64, error: &str) -> Result<(), rusqlite::Error> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE pipeline_jobs SET status = 'failed', last_error = ?1, updated_at = ?2 WHERE id = ?3",
+            params![error, now, job_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pipeline_jobs(&self) -> Result<Vec<PipelineJobRecord>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, pipeline_id, user_id, source_path, file_name, sha256, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at
+             FROM pipeline_jobs ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(PipelineJobRecord {
+                id: row.get(0)?,
+                pipeline_id: row.get(1)?,
+                user_id: row.get(2)?,
+                source_path: row.get(3)?,
+                file_name: row.get(4)?,
+                sha256: row.get(5)?,
+                status: row.get(6)?,
+                attempts: row.get(7)?,
+                max_attempts: row.get(8)?,
+                next_run_at: row.get(9)?,
+                last_error: row.get(10)?,
+                created_at: row.get(11)?,
+                updated_at: row.get(12)?,
+            })
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
     }
 }

@@ -1,3 +1,4 @@
+use crate::pipelines::PipelinesConfig;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -11,6 +12,8 @@ pub struct Config {
     pub internal_api_token: String,
     pub trusted_proxy_cidrs: Vec<String>,
     pub require_auth: bool,
+    pub pipelines: PipelinesConfig,
+    pub pipeline_retry_base_ms: u64,
 }
 
 fn default_trusted_proxy_cidrs() -> Vec<String> {
@@ -37,6 +40,8 @@ impl Config {
             internal_api_token: "test-internal-token".to_string(),
             trusted_proxy_cidrs: default_trusted_proxy_cidrs(),
             require_auth: false,
+            pipelines: PipelinesConfig::default(),
+            pipeline_retry_base_ms: 20,
         };
         std::fs::create_dir_all(&cfg.storage_dir).expect("Failed to create test storage dir");
         std::fs::create_dir_all(cfg.shared_root()).expect("Failed to create shared dir");
@@ -74,6 +79,17 @@ impl Config {
         let require_auth = std::env::var("MOCAMBO_REQUIRE_AUTH").ok().is_some_and(|v| {
             matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
         });
+        let pipelines = std::env::var("MOCAMBO_PIPELINES_CONFIG")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .and_then(|p| PipelinesConfig::from_file(&p).ok())
+            .unwrap_or_default();
+        let pipeline_retry_base_ms = std::env::var("MOCAMBO_PIPELINE_RETRY_BASE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(2000);
 
         if let Some(parent) = db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -89,6 +105,8 @@ impl Config {
             internal_api_token,
             trusted_proxy_cidrs,
             require_auth,
+            pipelines,
+            pipeline_retry_base_ms,
         };
         let _ = std::fs::create_dir_all(&cfg.storage_dir);
         let _ = std::fs::create_dir_all(cfg.shared_root());
