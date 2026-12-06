@@ -86,7 +86,7 @@ async fn test_api_dedup_endpoint_creates_hardlink() {
     let db = Database::init(&config.db_path).unwrap();
 
     // Prepare an original file on disk
-    let original_rel = "Timeline/2026/11/original.jpg";
+    let original_rel = "users/default/Timeline/2026/11/original.jpg";
     let original_abs = config.storage_dir.join(original_rel);
     std::fs::create_dir_all(original_abs.parent().unwrap()).unwrap();
     std::fs::write(&original_abs, b"sample duplicate photo content").unwrap();
@@ -94,7 +94,7 @@ async fn test_api_dedup_endpoint_creates_hardlink() {
     let hash = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
     db.record_file_with_metadata(
         "default",
-        "/dav/Timeline/2026/11/original.jpg",
+        original_rel,
         "original.jpg",
         30,
         hash,
@@ -126,7 +126,7 @@ async fn test_api_dedup_endpoint_creates_hardlink() {
     assert_eq!(res.status(), StatusCode::CREATED);
 
     let target_abs = config
-        .storage_dir
+        .user_dir("default")
         .join("Timeline/2026/11/WhatsApp/duplicate.jpg");
     assert!(target_abs.exists());
 
@@ -152,7 +152,7 @@ async fn test_webdav_put_with_source_headers_and_dedup() {
     let app = create_app(config.clone(), db.clone()).await.unwrap();
 
     let content = b"unique-image-payload-for-webdav-sync";
-    std::fs::create_dir_all(config.storage_dir.join("Timeline/2026/11")).unwrap();
+    std::fs::create_dir_all(config.user_dir("default").join("Timeline/2026/11")).unwrap();
 
     // 1. Upload original file via WebDAV PUT
     let req1 = Request::builder()
@@ -196,8 +196,12 @@ async fn test_webdav_put_with_source_headers_and_dedup() {
     assert_eq!(rec2.sha256, rec1.sha256);
 
     // Verify storage hardlink deduplication: same inode on disk
-    let path1 = config.storage_dir.join("Timeline/2026/11/camera.jpg");
-    let path2 = config.storage_dir.join("Timeline/2026/11/whatsapp.jpg");
+    let path1 = config
+        .user_dir("default")
+        .join("Timeline/2026/11/camera.jpg");
+    let path2 = config
+        .user_dir("default")
+        .join("Timeline/2026/11/whatsapp.jpg");
     assert!(path1.exists());
     assert!(path2.exists());
     assert_eq!(

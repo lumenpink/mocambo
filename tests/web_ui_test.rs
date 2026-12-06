@@ -62,10 +62,11 @@ async fn test_api_files_and_raw_streaming() {
     let db = Database::init(&config.db_path).unwrap();
 
     // Criar arquivos e pastas de teste
-    let subfolder = config.storage_dir.join("documentos");
+    let user_root = config.user_dir("default");
+    let subfolder = user_root.join("documentos");
     fs::create_dir_all(&subfolder).unwrap();
     fs::write(
-        config.storage_dir.join("manifesto.txt"),
+        user_root.join("manifesto.txt"),
         b"Soberania de dados e privacidade",
     )
     .unwrap();

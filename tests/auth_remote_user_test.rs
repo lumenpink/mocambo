@@ -11,7 +11,7 @@ use tower::ServiceExt;
 async fn test_webdav_put_with_remote_user_header() {
     let temp_dir = TempDir::new().unwrap();
     let config = Config::new_for_test(temp_dir.path());
-    std::fs::create_dir_all(config.storage_dir.join("zotero")).unwrap();
+    std::fs::create_dir_all(config.user_dir("lumen").join("zotero")).unwrap();
     let db = Database::init(&config.db_path).unwrap();
     let app = create_app(config.clone(), db.clone()).await.unwrap();
 
@@ -32,7 +32,7 @@ async fn test_webdav_put_with_remote_user_header() {
 
     // Buscar no banco e verificar se o user_id é "lumen"
     let file = db
-        .get_file_by_storage_path("/dav/zotero/paper_lumen.pdf")
+        .get_file_by_storage_path("users/lumen/zotero/paper_lumen.pdf")
         .unwrap()
         .expect("arquivo deve estar indexado");
 
@@ -44,7 +44,7 @@ async fn test_webdav_put_with_remote_user_header() {
 async fn test_webdav_put_with_x_forwarded_user_header() {
     let temp_dir = TempDir::new().unwrap();
     let config = Config::new_for_test(temp_dir.path());
-    std::fs::create_dir_all(config.storage_dir.join("zotero")).unwrap();
+    std::fs::create_dir_all(config.user_dir("maria").join("zotero")).unwrap();
     let db = Database::init(&config.db_path).unwrap();
     let app = create_app(config.clone(), db.clone()).await.unwrap();
 
@@ -60,7 +60,7 @@ async fn test_webdav_put_with_x_forwarded_user_header() {
     assert!(res.status().is_success());
 
     let file = db
-        .get_file_by_storage_path("/dav/zotero/paper_maria.pdf")
+        .get_file_by_storage_path("users/maria/zotero/paper_maria.pdf")
         .unwrap()
         .expect("arquivo deve estar indexado");
 
@@ -71,7 +71,7 @@ async fn test_webdav_put_with_x_forwarded_user_header() {
 async fn test_webdav_put_without_user_header_fallback() {
     let temp_dir = TempDir::new().unwrap();
     let config = Config::new_for_test(temp_dir.path());
-    std::fs::create_dir_all(config.storage_dir.join("zotero")).unwrap();
+    std::fs::create_dir_all(config.user_dir("default").join("zotero")).unwrap();
     let db = Database::init(&config.db_path).unwrap();
     let app = create_app(config.clone(), db.clone()).await.unwrap();
 
@@ -86,7 +86,7 @@ async fn test_webdav_put_without_user_header_fallback() {
     assert!(res.status().is_success());
 
     let file = db
-        .get_file_by_storage_path("/dav/zotero/paper_default.pdf")
+        .get_file_by_storage_path("users/default/zotero/paper_default.pdf")
         .unwrap()
         .expect("arquivo deve estar indexado");
 
@@ -97,7 +97,7 @@ async fn test_webdav_put_without_user_header_fallback() {
 async fn test_api_dedup_with_remote_user_header() {
     let temp_dir = TempDir::new().unwrap();
     let config = Config::new_for_test(temp_dir.path());
-    std::fs::create_dir_all(config.storage_dir.join("zotero")).unwrap();
+    std::fs::create_dir_all(config.user_dir("lumen").join("zotero")).unwrap();
     let db = Database::init(&config.db_path).unwrap();
     let app = create_app(config.clone(), db.clone()).await.unwrap();
 
@@ -113,7 +113,7 @@ async fn test_api_dedup_with_remote_user_header() {
     assert!(res.status().is_success());
 
     let original = db
-        .get_file_by_storage_path("/dav/zotero/original.pdf")
+        .get_file_by_storage_path("users/lumen/zotero/original.pdf")
         .unwrap()
         .expect("original encontrado");
 
@@ -138,7 +138,7 @@ async fn test_api_dedup_with_remote_user_header() {
     assert_eq!(dedup_res.status(), StatusCode::CREATED);
 
     let deduped = db
-        .get_file_by_storage_path("/dav/Drive/deduped.pdf")
+        .get_file_by_storage_path("users/maria/Drive/deduped.pdf")
         .unwrap()
         .expect("arquivo dedup deve existir no banco");
 

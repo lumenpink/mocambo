@@ -80,7 +80,7 @@ async fn test_webdav_put_and_check_hash() {
     );
 
     // 2. Verify physical POSIX persistence on disk
-    let expected_file_path = config.storage_dir.join("Drive").join("hello.txt");
+    let expected_file_path = config.user_dir("default").join("Drive").join("hello.txt");
     assert!(
         expected_file_path.exists(),
         "File was not written to POSIX disk at {:?}",
@@ -200,7 +200,7 @@ async fn test_webdav_delete_removes_from_database_and_disk() {
     assert!(del_res.status().is_success());
 
     // Verify physical file is gone
-    let file_path = config.storage_dir.join("Drive").join("temp.txt");
+    let file_path = config.user_dir("default").join("Drive").join("temp.txt");
     assert!(!file_path.exists(), "Physical file must be deleted");
 
     // Verify DB record is gone
@@ -259,7 +259,7 @@ async fn test_nested_timeline_directory_creation_and_upload() {
 
     // Verify file on disk
     let photo_path = config
-        .storage_dir
+        .user_dir("default")
         .join("Timeline")
         .join("2026")
         .join("10")

@@ -95,7 +95,7 @@ async fn test_fuxico_share_lifecycle_and_internal_streaming() {
     let db = Database::init(&config.db_path).unwrap();
 
     // Criar arquivo real no disco POSIX
-    let drive_dir = config.storage_dir.join("Drive");
+    let drive_dir = config.user_dir("default").join("Drive");
     let file_path = drive_dir.join("relatorio.pdf");
     let file_content = b"PDF-1.4 Mock Stream Payload For Mocambo Share Test";
     tokio::fs::write(&file_path, file_content).await.unwrap();
@@ -103,7 +103,7 @@ async fn test_fuxico_share_lifecycle_and_internal_streaming() {
     // Registrar arquivo no banco de dados local
     db.record_file(
         "default",
-        "Drive/relatorio.pdf",
+        "users/default/Drive/relatorio.pdf",
         "relatorio.pdf",
         file_content.len() as i64,
         "dummy_sha256",
@@ -299,13 +299,16 @@ async fn test_webdav_delete_revokes_active_share() {
     config.fuxico_base_url = format!("http://{}", mock_addr);
     let db = Database::init(&config.db_path).unwrap();
 
-    let file_path = config.storage_dir.join("Drive").join("documento.txt");
+    let file_path = config
+        .user_dir("default")
+        .join("Drive")
+        .join("documento.txt");
     tokio::fs::write(&file_path, b"conteudo importante")
         .await
         .unwrap();
     db.record_file(
         "default",
-        "Drive/documento.txt",
+        "users/default/Drive/documento.txt",
         "documento.txt",
         19,
         "dummy_hash",

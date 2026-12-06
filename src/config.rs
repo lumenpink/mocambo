@@ -8,25 +8,39 @@ pub struct Config {
     pub fuxico_base_url: String,
     pub fuxico_api_token: String,
     pub mocambo_internal_url: String,
+    pub trusted_proxy_cidrs: Vec<String>,
+    pub require_auth: bool,
+}
+
+fn default_trusted_proxy_cidrs() -> Vec<String> {
+    vec![
+        "127.0.0.1/32".to_string(),
+        "::1/128".to_string(),
+        "172.16.0.0/12".to_string(),
+        "10.0.0.0/8".to_string(),
+        "100.64.0.0/10".to_string(),
+    ]
 }
 
 impl Config {
     pub fn new_for_test(temp_dir: &Path) -> Self {
         let storage_dir = temp_dir.join("storage");
         let db_path = temp_dir.join("mocambo.db");
-        std::fs::create_dir_all(&storage_dir).expect("Failed to create test storage dir");
-        std::fs::create_dir_all(storage_dir.join("Drive")).expect("Failed to create Drive dir");
-        std::fs::create_dir_all(storage_dir.join("Timeline"))
-            .expect("Failed to create Timeline dir");
-
-        Self {
+        let cfg = Self {
             storage_dir,
             db_path,
             bind_addr: "127.0.0.1:0".to_string(),
             fuxico_base_url: "https://2lp.in".to_string(),
-            fuxico_api_token: "".to_string(),
+            fuxico_api_token: String::new(),
             mocambo_internal_url: "http://127.0.0.1:8080".to_string(),
-        }
+            trusted_proxy_cidrs: default_trusted_proxy_cidrs(),
+            require_auth: false,
+        };
+        std::fs::create_dir_all(&cfg.storage_dir).expect("Failed to create test storage dir");
+        std::fs::create_dir_all(cfg.shared_root()).expect("Failed to create shared dir");
+        cfg.ensure_user_dirs("default")
+            .expect("Failed to create default user dirs");
+        cfg
     }
 
     pub fn from_env() -> Self {
@@ -43,21 +57,71 @@ impl Config {
         let fuxico_api_token = std::env::var("MOCAMBO_FUXICO_API_TOKEN").unwrap_or_default();
         let mocambo_internal_url = std::env::var("MOCAMBO_INTERNAL_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
+        let trusted_proxy_cidrs = std::env::var("MOCAMBO_TRUSTED_PROXY_CIDRS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(default_trusted_proxy_cidrs);
+        let require_auth = std::env::var("MOCAMBO_REQUIRE_AUTH").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        });
 
         if let Some(parent) = db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::create_dir_all(&storage_dir);
-        let _ = std::fs::create_dir_all(storage_dir.join("Drive"));
-        let _ = std::fs::create_dir_all(storage_dir.join("Timeline"));
 
-        Self {
+        let cfg = Self {
             storage_dir,
             db_path,
             bind_addr,
             fuxico_base_url,
             fuxico_api_token,
             mocambo_internal_url,
-        }
+            trusted_proxy_cidrs,
+            require_auth,
+        };
+        let _ = std::fs::create_dir_all(&cfg.storage_dir);
+        let _ = std::fs::create_dir_all(cfg.shared_root());
+        let _ = cfg.ensure_user_dirs("default");
+        cfg
+    }
+
+    pub fn user_dir(&self, user_id: &str) -> PathBuf {
+        self.storage_dir.join("users").join(user_id)
+    }
+
+    pub fn ensure_user_dirs(&self, user_id: &str) -> std::io::Result<PathBuf> {
+        let root = self.user_dir(user_id);
+        std::fs::create_dir_all(root.join("Drive"))?;
+        std::fs::create_dir_all(root.join("Timeline"))?;
+        Ok(root)
+    }
+
+    pub fn shared_root(&self) -> PathBuf {
+        self.storage_dir.join("shared")
+    }
+
+    pub fn shared_dir(&self, slug: &str) -> PathBuf {
+        self.shared_root().join(slug)
+    }
+
+    pub fn ensure_shared_dir(&self, slug: &str) -> std::io::Result<PathBuf> {
+        let dir = self.shared_dir(slug);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    pub fn resolve_physical_path(&self, canonical_storage_path: &str) -> PathBuf {
+        let clean = canonical_storage_path
+            .trim_start_matches('/')
+            .trim_start_matches("dav/")
+            .trim_start_matches('/');
+        self.storage_dir.join(clean)
     }
 }

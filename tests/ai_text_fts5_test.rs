@@ -61,7 +61,7 @@ async fn test_async_text_extraction_and_fts5_search() {
             if data["total"].as_u64().unwrap_or(0) > 0 {
                 let first = &data["results"][0];
                 assert_eq!(first["file_name"], "algoritmo.txt");
-                assert_eq!(first["storage_path"], "Drive/algoritmo.txt");
+                assert_eq!(first["storage_path"], "users/default/Drive/algoritmo.txt");
                 let snippet = first["snippet"].as_str().unwrap();
                 assert!(snippet.contains("bizantino"));
                 indexed = true;

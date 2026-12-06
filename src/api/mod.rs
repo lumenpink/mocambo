@@ -1,6 +1,8 @@
+use crate::auth::{extract_identity, PeerIp};
 use crate::config::Config;
-use crate::db::{Database, ShareRecord};
+use crate::db::{is_valid_share_slug, Database, SharePermission, ShareRecord};
 use crate::fuxico::{FuxicoClient, FuxicoShareRequest};
+use crate::webdav::SHARED_MOUNT_NAME;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
@@ -50,6 +52,19 @@ pub struct SearchQuery {
     pub offset: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct CreateSharedFolderPayload {
+    pub slug: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GrantSharedFolderAclPayload {
+    pub subject_type: String,
+    pub subject_id: String,
+    pub permission: SharePermission,
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(crate::web_ui::web_ui_handler))
@@ -75,6 +90,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/shares", post(create_share_handler))
         .route("/api/shares/{token}", delete(revoke_share_handler))
         .route("/api/internal/stream/{token}", get(stream_share_handler))
+        .route(
+            "/api/shared-folders",
+            get(list_shared_folders_handler).post(create_shared_folder_handler),
+        )
+        .route(
+            "/api/shared-folders/{slug}/acl",
+            post(grant_shared_folder_acl_handler),
+        )
         .with_state(state)
 }
 
@@ -131,20 +154,31 @@ async fn check_file_get(
 
 async fn dedup_file_handler(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Json(payload): Json<DedupFilePayload>,
-) -> impl IntoResponse {
-    let user_id = headers
-        .get("remote-user")
-        .or_else(|| headers.get("x-forwarded-user"))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("default")
-        .trim();
-    let user_id = if user_id.is_empty() {
-        "default"
-    } else {
-        user_id
+) -> Response {
+    let identity = match extract_identity(&state.config, peer_ip, &headers) {
+        Ok(id) => id,
+        Err(err) => return err.into_http_response(),
     };
+
+    if payload.storage_path.contains("..") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Caminho de destino inválido" })),
+        )
+            .into_response();
+    }
+
+    if state.config.ensure_user_dirs(&identity.user_id).is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "Erro ao preparar diretório da usuária" })),
+        )
+            .into_response();
+    }
+
     let existing = match state.db.get_file_by_hash(&payload.sha256) {
         Ok(Some(rec)) => rec,
         Ok(None) => {
@@ -153,13 +187,15 @@ async fn dedup_file_handler(
                 Json(json!({
                     "error": "Hash não encontrado. Upload completo necessário."
                 })),
-            );
+            )
+                .into_response();
         }
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Erro no banco de dados: {}", e) })),
-            );
+            )
+                .into_response();
         }
     };
 
@@ -168,14 +204,58 @@ async fn dedup_file_handler(
         .trim_start_matches('/')
         .trim_start_matches("dav/")
         .trim_start_matches('/');
-    let target_abs = state.config.storage_dir.join(target_clean);
 
-    let existing_clean = existing
-        .storage_path
-        .trim_start_matches('/')
-        .trim_start_matches("dav/")
-        .trim_start_matches('/');
-    let existing_abs = state.config.storage_dir.join(existing_clean);
+    let canonical_target = if let Some(after_shared) =
+        target_clean.strip_prefix(&format!("{}/", SHARED_MOUNT_NAME))
+    {
+        let mut split = after_shared.splitn(2, '/');
+        let slug = split.next().unwrap_or("");
+        let rest = split.next().unwrap_or("");
+        if rest.is_empty() {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Caminho compartilhado inválido" })),
+            )
+                .into_response();
+        }
+        match state
+            .db
+            .resolve_shared_folder_permission(slug, &identity.user_id, &identity.groups)
+        {
+            Ok(Some(SharePermission::Rw)) => format!("shared/{}/{}", slug, rest),
+            Ok(_) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "Sem permissão de escrita na pasta compartilhada" })),
+                )
+                    .into_response()
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        }
+    } else if let Some(after_users) = target_clean.strip_prefix("users/") {
+        let mut split = after_users.splitn(2, '/');
+        let owner = split.next().unwrap_or("");
+        let rest = split.next().unwrap_or("");
+        if owner != identity.user_id || rest.is_empty() {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Acesso proibido ao espaço de outra usuária" })),
+            )
+                .into_response();
+        }
+        target_clean.to_string()
+    } else {
+        format!("users/{}/{}", identity.user_id, target_clean)
+    };
+
+    let target_abs = state.config.resolve_physical_path(&canonical_target);
+    let existing_abs = state.config.resolve_physical_path(&existing.storage_path);
 
     if !existing_abs.exists() {
         return (
@@ -183,7 +263,8 @@ async fn dedup_file_handler(
             Json(json!({
                 "error": "Arquivo físico de origem não encontrado no disco"
             })),
-        );
+        )
+            .into_response();
     }
 
     if let Some(parent) = target_abs.parent() {
@@ -191,7 +272,8 @@ async fn dedup_file_handler(
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Erro ao criar diretórios: {}", e) })),
-            );
+            )
+                .into_response();
         }
     }
 
@@ -203,14 +285,15 @@ async fn dedup_file_handler(
                     Json(json!({
                         "error": format!("Erro ao criar hardlink/cópia: {} / {}", e, copy_err)
                     })),
-                );
+                )
+                    .into_response();
             }
         }
     }
 
     if let Err(e) = state.db.record_file_with_metadata(
-        user_id,
-        &payload.storage_path,
+        &identity.user_id,
+        &canonical_target,
         &payload.file_name,
         existing.file_size,
         &payload.sha256,
@@ -221,14 +304,15 @@ async fn dedup_file_handler(
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("Erro ao registrar arquivo no banco: {}", e) })),
-        );
+        )
+            .into_response();
     }
 
     (
         StatusCode::CREATED,
         Json(json!({
             "status": "deduplicated",
-            "storage_path": payload.storage_path,
+            "storage_path": canonical_target,
             "sha256": payload.sha256,
             "file_size": existing.file_size,
             "mime_type": existing.mime_type,
@@ -236,6 +320,7 @@ async fn dedup_file_handler(
             "original_path": payload.original_path
         })),
     )
+        .into_response()
 }
 
 async fn get_sources_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -263,36 +348,56 @@ async fn get_files_by_source_handler(
 
 async fn search_handler(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
     Query(query): Query<SearchQuery>,
-) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+) -> Response {
+    let identity = match extract_identity(&state.config, peer_ip, &headers) {
+        Ok(id) => id,
+        Err(err) => return err.into_http_response(),
+    };
+
     let q = match query.q {
         Some(s) if !s.trim().is_empty() => s.trim().to_string(),
         _ => {
-            return Err((
+            return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "Parâmetro de busca 'q' é obrigatório" })),
-            ));
+            )
+                .into_response();
         }
     };
+
+    let accessible_slugs: Vec<String> = state
+        .db
+        .list_accessible_shared_folders(&identity.user_id, &identity.groups)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.slug)
+        .collect();
 
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
     let offset = query.offset.unwrap_or(0);
 
     // 1. Busca FTS5
-    let (_fts_total, fts_results) = state.db.search_fts(&q, 100, 0).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Erro na busca FTS5: {}", e) })),
-        )
-    })?;
+    let (_fts_total, fts_results) = match state.db.search_fts(&q, 500, 0) {
+        Ok(res) => res,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Erro na busca FTS5: {}", e) })),
+            )
+                .into_response();
+        }
+    };
 
     // 2. Busca Semântica Vetorial de Visão
     let vec_matches = match state.vision.embed_text(&q) {
-        Ok(q_vec) => state.db.search_vec(&q_vec, 100).unwrap_or_default(),
+        Ok(q_vec) => state.db.search_vec(&q_vec, 500).unwrap_or_default(),
         Err(_) => Vec::new(),
     };
 
-    // 3. Reciprocal Rank Fusion (RRF)
+    // 3. Reciprocal Rank Fusion (RRF) filtrado pelo escopo da usuária
     const K: f64 = 60.0;
     use std::collections::HashMap;
 
@@ -303,7 +408,17 @@ async fn search_handler(
 
     let mut map: HashMap<i64, RrfEntry> = HashMap::new();
 
-    for (rank, mut fts_res) in fts_results.into_iter().enumerate() {
+    for (rank, mut fts_res) in fts_results
+        .into_iter()
+        .filter(|r| {
+            Database::is_storage_path_accessible(
+                &r.storage_path,
+                &identity.user_id,
+                &accessible_slugs,
+            )
+        })
+        .enumerate()
+    {
         let score = 1.0 / (K + (rank as f64) + 1.0);
         let id = fts_res.id;
         fts_res.match_type = "text".to_string();
@@ -322,6 +437,13 @@ async fn search_handler(
             entry.rrf_score += score;
             entry.result.match_type = "hybrid".to_string();
         } else if let Ok(Some(file_rec)) = state.db.get_file_by_id(file_id) {
+            if !Database::is_storage_path_accessible(
+                &file_rec.storage_path,
+                &identity.user_id,
+                &accessible_slugs,
+            ) {
+                continue;
+            }
             let clean_path = file_rec.storage_path.trim_start_matches('/').to_string();
             let res = crate::db::SearchResult {
                 id: file_id,
@@ -362,35 +484,74 @@ async fn search_handler(
     let paged: Vec<crate::db::SearchResult> =
         combined.into_iter().skip(offset).take(limit).collect();
 
-    Ok((
+    (
         StatusCode::OK,
         Json(json!({
             "query": q,
             "total": total,
             "results": paged
         })),
-    ))
+    )
+        .into_response()
 }
 
 async fn create_share_handler(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
     Json(payload): Json<CreateSharePayload>,
-) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let file = state
+) -> Response {
+    let identity = match extract_identity(&state.config, peer_ip, &headers) {
+        Ok(id) => id,
+        Err(err) => return err.into_http_response(),
+    };
+
+    let clean_req = payload
+        .storage_path
+        .trim_start_matches('/')
+        .trim_start_matches("dav/")
+        .trim_start_matches('/');
+    let resolved_path = if clean_req.starts_with("users/") || clean_req.starts_with("shared/") {
+        clean_req.to_string()
+    } else if let Some(after_shared) = clean_req.strip_prefix(&format!("{}/", SHARED_MOUNT_NAME)) {
+        format!("shared/{}", after_shared)
+    } else {
+        format!("users/{}/{}", identity.user_id, clean_req)
+    };
+
+    let accessible_slugs: Vec<String> = state
         .db
-        .get_file_by_storage_path(&payload.storage_path)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-        })?
-        .ok_or_else(|| {
-            (
+        .list_accessible_shared_folders(&identity.user_id, &identity.groups)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.slug)
+        .collect();
+
+    if !Database::is_storage_path_accessible(&resolved_path, &identity.user_id, &accessible_slugs) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Acesso proibido ao arquivo solicitado" })),
+        )
+            .into_response();
+    }
+
+    let file = match state.db.get_file_by_storage_path(&resolved_path) {
+        Ok(Some(f)) => f,
+        Ok(None) => {
+            return (
                 StatusCode::NOT_FOUND,
                 Json(json!({ "error": "Arquivo não encontrado no storage do Mocambo" })),
             )
-        })?;
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
 
     let now_nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -400,7 +561,7 @@ async fn create_share_handler(
 
     let mut hasher = sha2::Sha256::new();
     hasher.update(now_nanos.to_le_bytes());
-    hasher.update(payload.storage_path.as_bytes());
+    hasher.update(resolved_path.as_bytes());
     let hash = hex::encode(hasher.finalize());
     let token = format!("moca_tok_{}", &hash[..32]);
 
@@ -419,12 +580,16 @@ async fn create_share_handler(
         ttl: payload.ttl,
     };
 
-    let fux_resp = state.fuxico.create_share(&fux_req).await.map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": format!("Falha ao registrar share no Fuxico: {}", e) })),
-        )
-    })?;
+    let fux_resp = match state.fuxico.create_share(&fux_req).await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("Falha ao registrar share no Fuxico: {}", e) })),
+            )
+                .into_response();
+        }
+    };
 
     let share_record = ShareRecord {
         id: format!("share_{}", &hash[..16]),
@@ -438,14 +603,15 @@ async fn create_share_handler(
         status: "active".to_string(),
     };
 
-    state.db.create_share(&share_record).map_err(|e| {
-        (
+    if let Err(e) = state.db.create_share(&share_record) {
+        return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
         )
-    })?;
+            .into_response();
+    }
 
-    Ok((
+    (
         StatusCode::CREATED,
         Json(json!({
             "token": token,
@@ -454,7 +620,8 @@ async fn create_share_handler(
             "fuxico_url": fux_resp.url,
             "created_at": now_secs
         })),
-    ))
+    )
+        .into_response()
 }
 
 async fn revoke_share_handler(
@@ -521,7 +688,7 @@ async fn stream_share_handler(
         }
     }
 
-    let abs_path = state.config.storage_dir.join(&share.storage_path);
+    let abs_path = state.config.resolve_physical_path(&share.storage_path);
     if !abs_path.exists() {
         return Err((StatusCode::NOT_FOUND, "Physical file not found"));
     }
@@ -561,4 +728,130 @@ async fn stream_share_handler(
     }
 
     Ok((headers, body).into_response())
+}
+
+async fn list_shared_folders_handler(
+    State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+) -> Response {
+    let identity = match extract_identity(&state.config, peer_ip, &headers) {
+        Ok(id) => id,
+        Err(err) => return err.into_http_response(),
+    };
+    match state
+        .db
+        .list_accessible_shared_folders(&identity.user_id, &identity.groups)
+    {
+        Ok(list) => (StatusCode::OK, Json(json!(list))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn create_shared_folder_handler(
+    State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+    Json(payload): Json<CreateSharedFolderPayload>,
+) -> Response {
+    let identity = match extract_identity(&state.config, peer_ip, &headers) {
+        Ok(id) => id,
+        Err(err) => return err.into_http_response(),
+    };
+    let slug = payload.slug.trim();
+    if !is_valid_share_slug(slug) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Slug inválido (use apenas a-z, 0-9, '-' e '_')" })),
+        )
+            .into_response();
+    }
+    if let Err(e) = state.config.ensure_shared_dir(slug) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Erro ao criar diretório compartilhado: {e}") })),
+        )
+            .into_response();
+    }
+    match state
+        .db
+        .create_shared_folder(slug, payload.display_name.trim(), &identity.user_id)
+    {
+        Ok(rec) => (StatusCode::CREATED, Json(json!(rec))).into_response(),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("Falha ao registrar pasta compartilhada: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn grant_shared_folder_acl_handler(
+    State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Json(payload): Json<GrantSharedFolderAclPayload>,
+) -> Response {
+    let identity = match extract_identity(&state.config, peer_ip, &headers) {
+        Ok(id) => id,
+        Err(err) => return err.into_http_response(),
+    };
+    if !matches!(payload.subject_type.as_str(), "user" | "group")
+        || payload.subject_id.trim().is_empty()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({ "error": "subject_type deve ser 'user' ou 'group' com subject_id válido" }),
+            ),
+        )
+            .into_response();
+    }
+    match state
+        .db
+        .resolve_shared_folder_permission(&slug, &identity.user_id, &identity.groups)
+    {
+        Ok(Some(SharePermission::Rw)) => {}
+        Ok(_) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Apenas usuárias com permissão rw podem gerenciar ACLs" })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    }
+    if let Err(e) = state.db.grant_shared_folder_access(
+        &slug,
+        &payload.subject_type,
+        payload.subject_id.trim(),
+        payload.permission,
+    ) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "slug": slug,
+            "subject_type": payload.subject_type,
+            "subject_id": payload.subject_id.trim(),
+            "permission": payload.permission
+        })),
+    )
+        .into_response()
 }

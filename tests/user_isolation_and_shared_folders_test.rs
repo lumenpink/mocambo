@@ -39,8 +39,14 @@ async fn test_user_isolation_across_webdav_and_web_ui() {
     // 3. Verifica arquivos físicos isolados em users/<user_id>/
     let lumen_disk = config.storage_dir.join("users/lumen/Drive/segredo.txt");
     let maria_disk = config.storage_dir.join("users/maria/Drive/segredo.txt");
-    assert_eq!(std::fs::read_to_string(&lumen_disk).unwrap(), "segredo da lumen");
-    assert_eq!(std::fs::read_to_string(&maria_disk).unwrap(), "segredo da maria");
+    assert_eq!(
+        std::fs::read_to_string(&lumen_disk).unwrap(),
+        "segredo da lumen"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&maria_disk).unwrap(),
+        "segredo da maria"
+    );
 
     // 4. Verifica storage_path canônico no SQLite
     let rec_lumen = db
@@ -62,9 +68,12 @@ async fn test_user_isolation_across_webdav_and_web_ui() {
         .header("Remote-User", "lumen")
         .body(Body::empty())
         .unwrap();
-    let body_lumen = to_bytes(app.clone().oneshot(get_lumen).await.unwrap().into_body(), 1024)
-        .await
-        .unwrap();
+    let body_lumen = to_bytes(
+        app.clone().oneshot(get_lumen).await.unwrap().into_body(),
+        1024,
+    )
+    .await
+    .unwrap();
     assert_eq!(body_lumen.as_ref(), b"segredo da lumen");
 
     let get_maria = Request::builder()
@@ -73,9 +82,12 @@ async fn test_user_isolation_across_webdav_and_web_ui() {
         .header("Remote-User", "maria")
         .body(Body::empty())
         .unwrap();
-    let body_maria = to_bytes(app.clone().oneshot(get_maria).await.unwrap().into_body(), 1024)
-        .await
-        .unwrap();
+    let body_maria = to_bytes(
+        app.clone().oneshot(get_maria).await.unwrap().into_body(),
+        1024,
+    )
+    .await
+    .unwrap();
     assert_eq!(body_maria.as_ref(), b"segredo da maria");
 
     // 6. GET /raw e /api/files respeitam o escopo da usuária
@@ -99,10 +111,8 @@ async fn test_user_isolation_across_webdav_and_web_ui() {
         .unwrap();
     let list_res = app.clone().oneshot(list_ana).await.unwrap();
     assert_eq!(list_res.status(), StatusCode::OK);
-    let list_json: Vec<Value> = serde_json::from_slice(
-        &to_bytes(list_res.into_body(), 4096).await.unwrap(),
-    )
-    .unwrap();
+    let list_json: Vec<Value> =
+        serde_json::from_slice(&to_bytes(list_res.into_body(), 4096).await.unwrap()).unwrap();
     assert!(list_json.is_empty());
 }
 
@@ -167,10 +177,9 @@ async fn test_shared_folders_acl_ro_rw_and_groups() {
         .unwrap();
     let prop_res = app.clone().oneshot(propfind_root).await.unwrap();
     assert!(prop_res.status().is_success());
-    let prop_xml = String::from_utf8_lossy(
-        &to_bytes(prop_res.into_body(), 64 * 1024).await.unwrap(),
-    )
-    .to_string();
+    let prop_xml =
+        String::from_utf8_lossy(&to_bytes(prop_res.into_body(), 64 * 1024).await.unwrap())
+            .to_string();
     assert!(prop_xml.contains("Compartilhados"));
 
     let get_maria = Request::builder()
@@ -223,7 +232,13 @@ async fn test_shared_folders_acl_ro_rw_and_groups() {
         .header("Remote-Groups", "usuarios, equipe")
         .body(Body::from("ok via grupo"))
         .unwrap();
-    assert!(app.clone().oneshot(put_ana).await.unwrap().status().is_success());
+    assert!(app
+        .clone()
+        .oneshot(put_ana)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
 
     // 4. estranha sem ACL recebe 403 e não vê familia
     let get_estranha = Request::builder()
@@ -245,7 +260,11 @@ async fn test_shared_folders_acl_ro_rw_and_groups() {
         .body(Body::empty())
         .unwrap();
     assert_eq!(
-        app.clone().oneshot(del_virtual_root).await.unwrap().status(),
+        app.clone()
+            .oneshot(del_virtual_root)
+            .await
+            .unwrap()
+            .status(),
         StatusCode::FORBIDDEN
     );
 
@@ -320,7 +339,13 @@ async fn test_rename_and_remove_directory_updates_sqlite_prefix() {
         .header("Remote-User", "lumen")
         .body(Body::empty())
         .unwrap();
-    assert!(app.clone().oneshot(mkcol).await.unwrap().status().is_success());
+    assert!(app
+        .clone()
+        .oneshot(mkcol)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
 
     let put = Request::builder()
         .method("PUT")
@@ -328,7 +353,13 @@ async fn test_rename_and_remove_directory_updates_sqlite_prefix() {
         .header("Remote-User", "lumen")
         .body(Body::from("conteudo indexado prefixo"))
         .unwrap();
-    assert!(app.clone().oneshot(put).await.unwrap().status().is_success());
+    assert!(app
+        .clone()
+        .oneshot(put)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
 
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 
@@ -359,7 +390,13 @@ async fn test_rename_and_remove_directory_updates_sqlite_prefix() {
         .header("Remote-User", "lumen")
         .body(Body::empty())
         .unwrap();
-    assert!(app.clone().oneshot(del).await.unwrap().status().is_success());
+    assert!(app
+        .clone()
+        .oneshot(del)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
 
     assert!(db
         .get_file_by_storage_path("users/lumen/Drive/pasta_b/sub.txt")

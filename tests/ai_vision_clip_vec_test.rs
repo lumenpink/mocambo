@@ -74,7 +74,10 @@ async fn test_async_vision_embedding_and_semantic_image_search() {
             if data["total"].as_u64().unwrap_or(0) > 0 {
                 let first = &data["results"][0];
                 assert_eq!(first["file_name"], "IMG_20261016_0042.jpg");
-                assert_eq!(first["storage_path"], "Timeline/IMG_20261016_0042.jpg");
+                assert_eq!(
+                    first["storage_path"],
+                    "users/default/Timeline/IMG_20261016_0042.jpg"
+                );
                 assert_eq!(first["mime_type"], "image/jpeg");
                 let match_type = first["match_type"].as_str().unwrap_or("");
                 assert!(

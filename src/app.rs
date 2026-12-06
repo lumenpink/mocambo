@@ -1,10 +1,14 @@
 use crate::api::{router as api_router, AppState};
+use crate::auth::{extract_identity, peer_ip_from_extensions};
 use crate::config::Config;
 use crate::db::Database;
-use crate::webdav::InterceptingFs;
+use crate::webdav::UserScopedFs;
 use axum::body::Body;
 use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::Router;
+use dav_server::memls::MemLs;
 use dav_server::DavHandler;
 use std::sync::Arc;
 
@@ -12,7 +16,6 @@ pub async fn create_app(
     config: Config,
     db: Database,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    let user_id = "default".to_string();
     let fuxico = Arc::new(crate::fuxico::FuxicoClient::new(
         config.fuxico_base_url.clone(),
         config.fuxico_api_token.clone(),
@@ -28,64 +31,97 @@ pub async fn create_app(
         vision.clone(),
     );
 
-    let fs = InterceptingFs::new_with_fuxico_and_indexer(
-        config.storage_dir.clone(),
-        db.clone(),
-        user_id,
-        Some(fuxico.clone()),
-        Some(indexer_handle),
-    );
-    let fs_for_fallback = (*fs).clone();
-    let dav_handler = Arc::new(
-        DavHandler::builder()
-            .strip_prefix("/dav")
-            .filesystem(fs)
-            .build_handler(),
-    );
+    let lock_system = (*MemLs::new()).clone();
 
     let state = AppState {
-        db,
+        db: db.clone(),
         config: config.clone(),
-        fuxico,
+        fuxico: fuxico.clone(),
         vision,
     };
+
     let app = api_router(state).fallback(move |req: Request| {
-        let handler = dav_handler.clone();
-        let fs = fs_for_fallback.clone();
+        let config = config.clone();
+        let db = db.clone();
+        let fuxico = fuxico.clone();
+        let indexer_handle = indexer_handle.clone();
+        let lock_system = lock_system.clone();
         async move {
-            if req.method() == http::Method::PUT {
-                let path = req.uri().path().to_string();
-                let user_id = req
-                    .headers()
-                    .get("remote-user")
-                    .or_else(|| req.headers().get("x-forwarded-user"))
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("default")
-                    .trim()
-                    .to_string();
+            let peer_ip = peer_ip_from_extensions(req.extensions());
+            let identity = match extract_identity(&config, peer_ip, req.headers()) {
+                Ok(id) => id,
+                Err(err) => return err.into_http_response(),
+            };
 
-                let user_id = if user_id.is_empty() {
-                    "default".to_string()
-                } else {
-                    user_id
-                };
-
-                let source = req
-                    .headers()
-                    .get("x-mocambo-source")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.to_string());
-                let original_path = req
-                    .headers()
-                    .get("x-mocambo-original-path")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.to_string());
-                fs.register_pending_metadata(&path, user_id, source, original_path);
+            if matches!(req.method().as_str(), "DELETE" | "MOVE")
+                && is_protected_virtual_dav_root(req.uri().path())
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    "Operação proibida na raiz de pastas compartilhadas",
+                )
+                    .into_response();
             }
-            let res = handler.handle(req).await;
-            res.map(Body::new)
+
+            let user_root = match config.ensure_user_dirs(&identity.user_id) {
+                Ok(p) => p,
+                Err(_) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Erro ao preparar diretório da usuária",
+                    )
+                        .into_response();
+                }
+            };
+
+            let source = req
+                .headers()
+                .get("x-mocambo-source")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            let original_path = req
+                .headers()
+                .get("x-mocambo-original-path")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+
+            let fs = UserScopedFs::new(
+                config.storage_dir.clone(),
+                user_root,
+                db,
+                identity.user_id.clone(),
+                identity.groups,
+                Some(fuxico),
+                Some(indexer_handle),
+                source,
+                original_path,
+            );
+
+            let dav_handler = DavHandler::builder()
+                .strip_prefix("/dav")
+                .filesystem(fs)
+                .locksystem(Box::new(lock_system))
+                .principal(&identity.user_id)
+                .build_handler();
+
+            let res = dav_handler.handle(req).await;
+            res.map(Body::new).into_response()
         }
     });
 
     Ok(app)
+}
+
+fn is_protected_virtual_dav_root(uri_path: &str) -> bool {
+    let trimmed = uri_path
+        .trim_start_matches('/')
+        .strip_prefix("dav")
+        .unwrap_or(uri_path.trim_start_matches('/'))
+        .trim_matches('/');
+    let mut parts = trimmed.split('/').filter(|s| !s.is_empty());
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(crate::webdav::SHARED_MOUNT_NAME), None, None)
+            | (Some(crate::webdav::SHARED_MOUNT_NAME), Some(_), None)
+    )
 }

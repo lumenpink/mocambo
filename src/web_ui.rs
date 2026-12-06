@@ -9,6 +9,8 @@ use std::time::UNIX_EPOCH;
 use tokio_util::io::ReaderStream;
 
 use crate::api::AppState;
+use crate::auth::{extract_identity, PeerIp};
+use crate::webdav::SHARED_MOUNT_NAME;
 
 #[derive(Debug, Deserialize)]
 pub struct ListFilesQuery {
@@ -41,8 +43,26 @@ pub async fn web_ui_handler() -> Response {
 
 pub async fn list_files_handler(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
     Query(query): Query<ListFilesQuery>,
 ) -> Response {
+    let identity = match extract_identity(&state.config, peer_ip, &headers) {
+        Ok(id) => id,
+        Err(err) => return err.into_http_response(),
+    };
+
+    let user_root = match state.config.ensure_user_dirs(&identity.user_id) {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Erro ao preparar diretório",
+            )
+                .into_response()
+        }
+    };
+
     let req_path = query.path.unwrap_or_else(|| "/".to_string());
 
     // Prevenção contra Directory Traversal
@@ -50,14 +70,71 @@ pub async fn list_files_handler(
         return (StatusCode::BAD_REQUEST, "Caminho inválido").into_response();
     }
 
-    let clean_rel = req_path.trim_start_matches('/');
-    let target_dir = state.config.storage_dir.join(clean_rel);
+    let clean_rel = req_path.trim_matches('/');
 
-    // Validar se o target_dir está contido em storage_dir
-    if let (Ok(canon_target), Ok(canon_root)) = (
-        target_dir.canonicalize(),
-        state.config.storage_dir.canonicalize(),
-    ) {
+    if clean_rel == SHARED_MOUNT_NAME {
+        let shares = match state
+            .db
+            .list_accessible_shared_folders(&identity.user_id, &identity.groups)
+        {
+            Ok(s) => s,
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Erro ao listar compartilhamentos",
+                )
+                    .into_response()
+            }
+        };
+        let items: Vec<FileItem> = shares
+            .into_iter()
+            .filter(|sf| state.config.shared_dir(&sf.slug).is_dir())
+            .map(|sf| FileItem {
+                name: sf.slug.clone(),
+                path: format!("/{}/{}", SHARED_MOUNT_NAME, sf.slug),
+                is_dir: true,
+                size: 0,
+                modified: (sf.created_at / 1000).max(0) as u64,
+                mime_type: "inode/directory".to_string(),
+            })
+            .collect();
+        return (StatusCode::OK, Json(items)).into_response();
+    }
+
+    let (base_root, rel_in_root, virtual_prefix) = if let Some(after_shared) =
+        clean_rel.strip_prefix(&format!("{}/", SHARED_MOUNT_NAME))
+    {
+        let mut split = after_shared.splitn(2, '/');
+        let slug = split.next().unwrap_or("");
+        let rest = split.next().unwrap_or("");
+        match state
+            .db
+            .resolve_shared_folder_permission(slug, &identity.user_id, &identity.groups)
+        {
+            Ok(Some(_)) => (
+                state.config.shared_dir(slug),
+                rest.to_string(),
+                format!("{}/{}", SHARED_MOUNT_NAME, slug),
+            ),
+            Ok(None) => return (StatusCode::FORBIDDEN, "Acesso proibido").into_response(),
+            Err(_) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "Erro ao validar ACL").into_response()
+            }
+        }
+    } else {
+        (user_root, clean_rel.to_string(), String::new())
+    };
+
+    let target_dir = if rel_in_root.is_empty() {
+        base_root.clone()
+    } else {
+        base_root.join(&rel_in_root)
+    };
+
+    // Validar se o target_dir está contido na raiz autorizada
+    if let (Ok(canon_target), Ok(canon_root)) =
+        (target_dir.canonicalize(), base_root.canonicalize())
+    {
         if !canon_target.starts_with(&canon_root) {
             return (StatusCode::FORBIDDEN, "Acesso proibido").into_response();
         }
@@ -73,9 +150,15 @@ pub async fn list_files_handler(
         }
     };
 
+    let rel_prefix = match (virtual_prefix.is_empty(), rel_in_root.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => rel_in_root.clone(),
+        (false, true) => virtual_prefix.clone(),
+        (false, false) => format!("{}/{}", virtual_prefix, rel_in_root),
+    };
+
     for entry in entries.flatten() {
         let file_name = entry.file_name().to_string_lossy().to_string();
-        // Ocultar arquivos internos ou ocultos
         if file_name.starts_with('.') {
             continue;
         }
@@ -94,10 +177,10 @@ pub async fn list_files_handler(
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        let item_rel = if clean_rel.is_empty() {
+        let item_rel = if rel_prefix.is_empty() {
             format!("/{}", file_name)
         } else {
-            format!("/{}/{}", clean_rel.trim_end_matches('/'), file_name)
+            format!("/{}/{}", rel_prefix.trim_end_matches('/'), file_name)
         };
 
         let mime_type = if is_dir {
@@ -118,6 +201,24 @@ pub async fn list_files_handler(
         });
     }
 
+    if clean_rel.is_empty() {
+        if let Ok(shares) = state
+            .db
+            .list_accessible_shared_folders(&identity.user_id, &identity.groups)
+        {
+            if !shares.is_empty() {
+                items.push(FileItem {
+                    name: SHARED_MOUNT_NAME.to_string(),
+                    path: format!("/{}", SHARED_MOUNT_NAME),
+                    is_dir: true,
+                    size: 0,
+                    modified: 0,
+                    mime_type: "inode/directory".to_string(),
+                });
+            }
+        }
+    }
+
     // Ordenar: pastas primeiro, depois alfabético
     items.sort_by(|a, b| {
         b.is_dir
@@ -130,25 +231,53 @@ pub async fn list_files_handler(
 
 pub async fn raw_file_handler(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
     axum::extract::Path(path): axum::extract::Path<String>,
 ) -> Response {
+    let identity = match extract_identity(&state.config, peer_ip, &headers) {
+        Ok(id) => id,
+        Err(err) => return err.into_http_response(),
+    };
+
     if path.contains("..") {
         return (StatusCode::BAD_REQUEST, "Caminho inválido").into_response();
     }
 
-    let clean_rel = path.trim_start_matches('/');
-    let file_path = state.config.storage_dir.join(clean_rel);
+    let clean_rel = path.trim_matches('/');
+    if clean_rel == SHARED_MOUNT_NAME {
+        return (StatusCode::FORBIDDEN, "Acesso proibido").into_response();
+    }
+
+    let (base_root, rel_in_root) = if let Some(after_shared) =
+        clean_rel.strip_prefix(&format!("{}/", SHARED_MOUNT_NAME))
+    {
+        let mut split = after_shared.splitn(2, '/');
+        let slug = split.next().unwrap_or("");
+        let rest = split.next().unwrap_or("");
+        match state
+            .db
+            .resolve_shared_folder_permission(slug, &identity.user_id, &identity.groups)
+        {
+            Ok(Some(_)) => (state.config.shared_dir(slug), rest.to_string()),
+            Ok(None) => return (StatusCode::FORBIDDEN, "Acesso proibido").into_response(),
+            Err(_) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "Erro ao validar ACL").into_response()
+            }
+        }
+    } else {
+        (
+            state.config.user_dir(&identity.user_id),
+            clean_rel.to_string(),
+        )
+    };
+
+    let file_path = base_root.join(&rel_in_root);
 
     // Validação canônica
-    let canon_root = match state.config.storage_dir.canonicalize() {
+    let canon_root = match base_root.canonicalize() {
         Ok(r) => r,
-        Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Configuração de storage inválida",
-            )
-                .into_response()
-        }
+        Err(_) => return (StatusCode::NOT_FOUND, "Arquivo não encontrado").into_response(),
     };
 
     let canon_file = match file_path.canonicalize() {

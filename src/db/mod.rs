@@ -4,6 +4,68 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SharePermission {
+    Ro,
+    Rw,
+}
+
+impl SharePermission {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SharePermission::Ro => "ro",
+            SharePermission::Rw => "rw",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ro" => Some(SharePermission::Ro),
+            "rw" => Some(SharePermission::Rw),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedFolderRecord {
+    pub slug: String,
+    pub display_name: String,
+    pub created_by: String,
+    pub created_at: i64,
+    pub permission: Option<SharePermission>,
+}
+
+pub fn is_valid_share_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn normalize_canon_path(path: &str) -> String {
+    path.trim_start_matches('/')
+        .trim_start_matches("dav/")
+        .trim_matches('/')
+        .to_string()
+}
+
+fn escape_like_prefix(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len());
+    for ch in prefix.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileRecord {
     pub id: i64,
@@ -112,7 +174,23 @@ impl Database {
                  FOREIGN KEY(file_id) REFERENCES files(id) ON DELETE CASCADE
              );
 
-             CREATE INDEX IF NOT EXISTS idx_files_vec_path ON files_vec(storage_path);",
+             CREATE INDEX IF NOT EXISTS idx_files_vec_path ON files_vec(storage_path);
+
+             CREATE TABLE IF NOT EXISTS shared_folders (
+                 slug TEXT PRIMARY KEY,
+                 display_name TEXT NOT NULL,
+                 created_by TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS shared_folder_acls (
+                 slug TEXT NOT NULL,
+                 subject_type TEXT NOT NULL CHECK(subject_type IN ('user', 'group')),
+                 subject_id TEXT NOT NULL,
+                 permission TEXT NOT NULL CHECK(permission IN ('ro', 'rw')),
+                 PRIMARY KEY (slug, subject_type, subject_id),
+                 FOREIGN KEY (slug) REFERENCES shared_folders(slug) ON DELETE CASCADE
+             );",
         )?;
 
         // Migrações seguras e idempotentes para bases já existentes
@@ -235,6 +313,287 @@ impl Database {
         Ok(())
     }
 
+    pub fn rename_path_or_prefix(
+        &self,
+        from_canon: &str,
+        to_canon: &str,
+    ) -> Result<Vec<ShareRecord>, rusqlite::Error> {
+        let from_clean = normalize_canon_path(from_canon);
+        let to_clean = normalize_canon_path(to_canon);
+        let from_like = format!("{}/%", escape_like_prefix(&from_clean));
+        let new_file_name = Path::new(&to_clean)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| to_clean.clone());
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let affected_shares = Self::query_shares_by_prefix_tx(&tx, &from_clean, &from_like)?;
+
+        tx.execute(
+            "UPDATE files SET storage_path = ?1, file_name = ?2 WHERE storage_path = ?3",
+            params![to_clean, new_file_name, from_clean],
+        )?;
+        tx.execute(
+            "UPDATE files
+             SET storage_path = ?2 || substr(storage_path, length(?1) + 1)
+             WHERE storage_path LIKE ?3 ESCAPE '\\'",
+            params![from_clean, to_clean, from_like],
+        )?;
+
+        tx.execute(
+            "UPDATE files_fts SET storage_path = ?1, file_name = ?2 WHERE storage_path = ?3",
+            params![to_clean, new_file_name, from_clean],
+        )?;
+        tx.execute(
+            "UPDATE files_fts
+             SET storage_path = ?2 || substr(storage_path, length(?1) + 1)
+             WHERE storage_path LIKE ?3 ESCAPE '\\'",
+            params![from_clean, to_clean, from_like],
+        )?;
+
+        tx.execute(
+            "UPDATE files_vec SET storage_path = ?1 WHERE storage_path = ?2",
+            params![to_clean, from_clean],
+        )?;
+        tx.execute(
+            "UPDATE files_vec
+             SET storage_path = ?2 || substr(storage_path, length(?1) + 1)
+             WHERE storage_path LIKE ?3 ESCAPE '\\'",
+            params![from_clean, to_clean, from_like],
+        )?;
+
+        tx.commit()?;
+        Ok(affected_shares)
+    }
+
+    pub fn remove_path_or_prefix(
+        &self,
+        target_canon: &str,
+    ) -> Result<Vec<ShareRecord>, rusqlite::Error> {
+        let target_clean = normalize_canon_path(target_canon);
+        let target_like = format!("{}/%", escape_like_prefix(&target_clean));
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let affected_shares = Self::query_shares_by_prefix_tx(&tx, &target_clean, &target_like)?;
+
+        tx.execute(
+            "DELETE FROM files_fts WHERE storage_path = ?1 OR storage_path LIKE ?2 ESCAPE '\\'",
+            params![target_clean, target_like],
+        )?;
+        tx.execute(
+            "DELETE FROM files_vec WHERE storage_path = ?1 OR storage_path LIKE ?2 ESCAPE '\\'",
+            params![target_clean, target_like],
+        )?;
+        tx.execute(
+            "DELETE FROM files WHERE storage_path = ?1 OR storage_path LIKE ?2 ESCAPE '\\'",
+            params![target_clean, target_like],
+        )?;
+
+        tx.commit()?;
+        Ok(affected_shares)
+    }
+
+    fn query_shares_by_prefix_tx(
+        tx: &rusqlite::Transaction<'_>,
+        clean: &str,
+        like_pattern: &str,
+    ) -> Result<Vec<ShareRecord>, rusqlite::Error> {
+        let with_slash = format!("/{}", clean);
+        let with_slash_like = format!("/{}", like_pattern);
+        let mut stmt = tx.prepare(
+            "SELECT id, token, user_id, storage_path, fuxico_slug, fuxico_url, created_at, expires_at, status
+             FROM shares
+             WHERE status = 'active'
+               AND (storage_path = ?1 OR storage_path = ?2
+                    OR storage_path LIKE ?3 ESCAPE '\\'
+                    OR storage_path LIKE ?4 ESCAPE '\\')",
+        )?;
+        let rows = stmt.query_map(
+            params![clean, with_slash, like_pattern, with_slash_like],
+            |row| {
+                Ok(ShareRecord {
+                    id: row.get(0)?,
+                    token: row.get(1)?,
+                    user_id: row.get(2)?,
+                    storage_path: row.get(3)?,
+                    fuxico_slug: row.get(4)?,
+                    fuxico_url: row.get(5)?,
+                    created_at: row.get(6)?,
+                    expires_at: row.get(7)?,
+                    status: row.get(8)?,
+                })
+            },
+        )?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    pub fn create_shared_folder(
+        &self,
+        slug: &str,
+        display_name: &str,
+        created_by: &str,
+    ) -> Result<SharedFolderRecord, rusqlite::Error> {
+        if !is_valid_share_slug(slug) {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "slug inválido: {slug}"
+            )));
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO shared_folders (slug, display_name, created_by, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![slug, display_name, created_by, now],
+        )?;
+        tx.execute(
+            "INSERT INTO shared_folder_acls (slug, subject_type, subject_id, permission)
+             VALUES (?1, 'user', ?2, 'rw')
+             ON CONFLICT(slug, subject_type, subject_id) DO UPDATE SET permission = 'rw'",
+            params![slug, created_by],
+        )?;
+        tx.commit()?;
+        Ok(SharedFolderRecord {
+            slug: slug.to_string(),
+            display_name: display_name.to_string(),
+            created_by: created_by.to_string(),
+            created_at: now,
+            permission: Some(SharePermission::Rw),
+        })
+    }
+
+    pub fn grant_shared_folder_access(
+        &self,
+        slug: &str,
+        subject_type: &str,
+        subject_id: &str,
+        permission: SharePermission,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO shared_folder_acls (slug, subject_type, subject_id, permission)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(slug, subject_type, subject_id) DO UPDATE SET permission = excluded.permission",
+            params![slug, subject_type, subject_id, permission.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_shared_folder_access(
+        &self,
+        slug: &str,
+        subject_type: &str,
+        subject_id: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM shared_folder_acls
+             WHERE slug = ?1 AND subject_type = ?2 AND subject_id = ?3",
+            params![slug, subject_type, subject_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_accessible_shared_folders(
+        &self,
+        user_id: &str,
+        groups: &[String],
+    ) -> Result<Vec<SharedFolderRecord>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT sf.slug, sf.display_name, sf.created_by, sf.created_at, acl.subject_type, acl.subject_id, acl.permission
+             FROM shared_folders sf
+             JOIN shared_folder_acls acl ON acl.slug = sf.slug
+             ORDER BY sf.slug ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })?;
+
+        let mut map: std::collections::BTreeMap<String, SharedFolderRecord> =
+            std::collections::BTreeMap::new();
+        for r in rows {
+            let (slug, display_name, created_by, created_at, subj_type, subj_id, perm_raw) = r?;
+            let matches = (subj_type == "user" && subj_id == user_id)
+                || (subj_type == "group" && groups.iter().any(|g| g == &subj_id));
+            if !matches {
+                continue;
+            }
+            let Some(perm) = SharePermission::from_db(&perm_raw) else {
+                continue;
+            };
+            map.entry(slug.clone())
+                .and_modify(|entry| {
+                    if perm == SharePermission::Rw {
+                        entry.permission = Some(SharePermission::Rw);
+                    }
+                })
+                .or_insert(SharedFolderRecord {
+                    slug,
+                    display_name,
+                    created_by,
+                    created_at,
+                    permission: Some(perm),
+                });
+        }
+        Ok(map.into_values().collect())
+    }
+
+    pub fn resolve_shared_folder_permission(
+        &self,
+        slug: &str,
+        user_id: &str,
+        groups: &[String],
+    ) -> Result<Option<SharePermission>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT subject_type, subject_id, permission
+             FROM shared_folder_acls
+             WHERE slug = ?1",
+        )?;
+        let rows = stmt.query_map(params![slug], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut effective: Option<SharePermission> = None;
+        for r in rows {
+            let (subj_type, subj_id, perm_raw) = r?;
+            let matches = (subj_type == "user" && subj_id == user_id)
+                || (subj_type == "group" && groups.iter().any(|g| g == &subj_id));
+            if !matches {
+                continue;
+            }
+            match SharePermission::from_db(&perm_raw) {
+                Some(SharePermission::Rw) => return Ok(Some(SharePermission::Rw)),
+                Some(SharePermission::Ro) => effective = Some(SharePermission::Ro),
+                None => {}
+            }
+        }
+        Ok(effective)
+    }
+
     pub fn remove_file_by_path(&self, storage_path: &str) -> Result<(), rusqlite::Error> {
         let clean = storage_path.trim_start_matches('/');
         let with_slash = format!("/{}", clean);
@@ -250,20 +609,26 @@ impl Database {
         &self,
         storage_path: &str,
     ) -> Result<Option<FileRecord>, rusqlite::Error> {
-        let clean = storage_path
-            .trim_start_matches('/')
-            .trim_start_matches("dav/")
-            .trim_start_matches('/');
+        let clean = normalize_canon_path(storage_path);
         let with_slash = format!("/{}", clean);
         let with_dav = format!("/dav/{}", clean);
         let dav_no_slash = format!("dav/{}", clean);
+        let default_user_path = format!("users/default/{}", clean);
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, user_id, storage_path, file_name, file_size, sha256, mime_type, source, original_path, created_at, mtime, analysis_status
-             FROM files WHERE storage_path = ?1 OR storage_path = ?2 OR storage_path = ?3 OR storage_path = ?4 LIMIT 1",
+             FROM files
+             WHERE storage_path = ?1 OR storage_path = ?2 OR storage_path = ?3 OR storage_path = ?4 OR storage_path = ?5
+             LIMIT 1",
         )?;
 
-        let mut rows = stmt.query(params![clean, with_slash, with_dav, dav_no_slash])?;
+        let mut rows = stmt.query(params![
+            clean,
+            with_slash,
+            with_dav,
+            dav_no_slash,
+            default_user_path
+        ])?;
         if let Some(row) = rows.next()? {
             Ok(Some(FileRecord {
                 id: row.get(0)?,
@@ -640,5 +1005,24 @@ impl Database {
         }
 
         Ok(matches)
+    }
+
+    pub fn is_storage_path_accessible(
+        storage_path: &str,
+        user_id: &str,
+        accessible_slugs: &[String],
+    ) -> bool {
+        let clean = normalize_canon_path(storage_path);
+        let user_prefix = format!("users/{}/", user_id);
+        if clean.starts_with(&user_prefix) {
+            return true;
+        }
+        if let Some(rest) = clean.strip_prefix("shared/") {
+            if let Some((slug, _)) = rest.split_once('/') {
+                return accessible_slugs.iter().any(|s| s == slug);
+            }
+            return accessible_slugs.iter().any(|s| s == rest);
+        }
+        false
     }
 }
