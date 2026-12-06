@@ -82,6 +82,6 @@ O módulo `src/auth.rs` centraliza a extração de identidade (`user_id` + `grou
 
 ## 3. Critérios de Aceite DD-TDD
 
-- [ ] **Red Test:** `tests/user_isolation_and_shared_folders_test.rs` validando isolamento entre usuárias, ACL `ro`/`rw` por usuária e grupo em `/Compartilhados/<slug>`, rejeição `403` fora de `trusted_proxy_cidrs` e atualização/remoção por prefixo no SQLite ao mover/apagar diretórios.
-- [ ] **Green Implementation:** `src/auth.rs`, `src/config.rs`, `src/db/mod.rs`, `src/webdav/mod.rs`, `src/app.rs`, `src/main.rs`, `src/web_ui.rs`, `src/api/mod.rs`.
-- [ ] **Quality Gate:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` e toda a suíte de testes aprovada sem warnings.
+- [x] **Red Test:** `tests/user_isolation_and_shared_folders_test.rs` validando isolamento entre usuárias, ACL `ro`/`rw` por usuária e grupo em `/Compartilhados/<slug>`, rejeição `403` fora de `trusted_proxy_cidrs` e atualização/remoção por prefixo no SQLite ao mover/apagar diretórios.
+- [x] **Green Implementation:** `src/auth.rs`, `src/config.rs`, `src/db/mod.rs`, `src/webdav/mod.rs`, `src/app.rs`, `src/main.rs`, `src/web_ui.rs`, `src/api/mod.rs`.
+- [x] **Quality Gate:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` e toda a suíte de testes aprovada sem warnings.
