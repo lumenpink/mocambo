@@ -73,6 +73,6 @@ max_attempts = 5
 
 ## 4. Critérios de Aceite DD-TDD
 
-- [ ] **Red Test:** `tests/pipelines_dispatch_test.rs` validando auto-provisionamento, proteção `403`, `ingest_ref` integrado com `#47`, `transform` (`1 -> 1` via `MOVE` e `1 -> N` via `tar`), quarentena em `erro/` + `.erro.txt`, retry em `503` e bypass de lixo de SO / indexação na entrada.
-- [ ] **Green Implementation:** `Cargo.toml`, `src/pipelines/mod.rs`, `src/db/mod.rs`, `src/config.rs`, `src/webdav/mod.rs`, `src/app.rs`, `src/web_ui.rs`.
-- [ ] **Quality Gate:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` e testes aprovados.
+- [x] **Red Test:** `tests/pipelines_dispatch_test.rs` validando auto-provisionamento, proteção `403`, `ingest_ref` integrado com `#47`, `transform` (`1 -> 1` via `MOVE` e `1 -> N` via `tar`), quarentena em `erro/` + `.erro.txt`, retry em `503` e bypass de lixo de SO / indexação na entrada.
+- [x] **Green Implementation:** `Cargo.toml`, `src/pipelines/mod.rs`, `src/db/mod.rs`, `src/config.rs`, `src/webdav/mod.rs`, `src/app.rs`, `src/web_ui.rs`.
+- [x] **Quality Gate:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` e testes aprovados.
