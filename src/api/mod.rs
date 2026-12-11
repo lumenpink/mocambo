@@ -1,4 +1,6 @@
-use crate::auth::{extract_identity, is_valid_username, PeerIp};
+use crate::auth::{
+    audit_service_token, ensure_not_service_token, extract_identity, is_valid_username, PeerIp,
+};
 use crate::config::Config;
 use crate::db::{is_valid_share_slug, Database, SharePermission, ShareRecord};
 use crate::fuxico::{FuxicoClient, FuxicoShareRequest};
@@ -117,22 +119,62 @@ async fn healthcheck() -> impl IntoResponse {
     )
 }
 
+/// Resolve o arquivo pelo hash respeitando o escopo da identidade.
+/// Token de serviço só enxerga o próprio escopo; fora dele, `404`
+/// sem vazar existência. Identidade comum mantém o comportamento atual.
+fn resolve_checked_file(
+    state: &AppState,
+    identity: &crate::auth::RequestIdentity,
+    hash: &str,
+) -> Option<crate::db::FileRecord> {
+    if identity.is_service_token() {
+        let accessible_slugs: Vec<String> = state
+            .db
+            .list_accessible_shared_folders(&identity.user_id, &identity.groups)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.slug)
+            .collect();
+        state
+            .db
+            .get_accessible_file_by_hash(hash, &identity.user_id, &accessible_slugs)
+            .ok()
+            .flatten()
+    } else {
+        state.db.get_file_by_hash(hash).ok().flatten()
+    }
+}
+
 async fn check_file_head(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
     Path(hash): Path<String>,
-) -> impl IntoResponse {
-    match state.db.get_file_by_hash(&hash) {
-        Ok(Some(_)) => StatusCode::OK,
-        _ => StatusCode::NOT_FOUND,
+) -> Response {
+    let identity = match extract_identity(&state.config, &state.db, peer_ip, &headers) {
+        Ok(id) => id,
+        Err(err) => return err.into_http_response(),
+    };
+    audit_service_token(&state.db, &identity, "GET /api/files/check", Some(&hash));
+    match resolve_checked_file(&state, &identity, &hash) {
+        Some(_) => StatusCode::OK.into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
 async fn check_file_get(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
     Path(hash): Path<String>,
-) -> impl IntoResponse {
-    match state.db.get_file_by_hash(&hash) {
-        Ok(Some(record)) => (
+) -> Response {
+    let identity = match extract_identity(&state.config, &state.db, peer_ip, &headers) {
+        Ok(id) => id,
+        Err(err) => return err.into_http_response(),
+    };
+    audit_service_token(&state.db, &identity, "GET /api/files/check", Some(&hash));
+    match resolve_checked_file(&state, &identity, &hash) {
+        Some(record) => (
             StatusCode::OK,
             Json(json!({
                 "exists": true,
@@ -147,14 +189,16 @@ async fn check_file_get(
                 "mtime": record.mtime,
                 "analysis_status": record.analysis_status,
             })),
-        ),
-        _ => (
+        )
+            .into_response(),
+        None => (
             StatusCode::NOT_FOUND,
             Json(json!({
                 "exists": false,
                 "error": "Arquivo não encontrado para este hash SHA-256"
             })),
-        ),
+        )
+            .into_response(),
     }
 }
 
@@ -164,10 +208,13 @@ async fn dedup_file_handler(
     headers: HeaderMap,
     Json(payload): Json<DedupFilePayload>,
 ) -> Response {
-    let identity = match extract_identity(&state.config, peer_ip, &headers) {
+    let identity = match extract_identity(&state.config, &state.db, peer_ip, &headers) {
         Ok(id) => id,
         Err(err) => return err.into_http_response(),
     };
+    if let Err(resp) = ensure_not_service_token(&identity) {
+        return *resp;
+    }
 
     if payload.storage_path.contains("..") {
         return (
@@ -329,26 +376,102 @@ async fn dedup_file_handler(
         .into_response()
 }
 
-async fn get_sources_handler(State(state): State<AppState>) -> impl IntoResponse {
+async fn get_sources_handler(
+    State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+) -> Response {
+    let identity = match extract_identity(&state.config, &state.db, peer_ip, &headers) {
+        Ok(id) => id,
+        Err(err) => return err.into_http_response(),
+    };
+    audit_service_token(&state.db, &identity, "GET /api/files/sources", None);
+
+    if identity.is_service_token() {
+        // Origens só dos arquivos dentro do escopo do token.
+        let accessible_slugs: Vec<String> = state
+            .db
+            .list_accessible_shared_folders(&identity.user_id, &identity.groups)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.slug)
+            .collect();
+        let mut sources: Vec<String> = Vec::new();
+        if let Ok(all) = state.db.get_sources() {
+            for source in all {
+                if let Ok(files) = state.db.get_files_by_source(&source) {
+                    if files.iter().any(|f| {
+                        Database::is_storage_path_accessible(
+                            &f.storage_path,
+                            &identity.user_id,
+                            &accessible_slugs,
+                        )
+                    }) {
+                        sources.push(source);
+                    }
+                }
+            }
+        }
+        return (StatusCode::OK, Json(json!(sources))).into_response();
+    }
+
     match state.db.get_sources() {
-        Ok(sources) => (StatusCode::OK, Json(json!(sources))),
+        Ok(sources) => (StatusCode::OK, Json(json!(sources))).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("Erro ao consultar origens: {}", e) })),
-        ),
+        )
+            .into_response(),
     }
 }
 
 async fn get_files_by_source_handler(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
     Query(query): Query<SourceQuery>,
-) -> impl IntoResponse {
+) -> Response {
+    let identity = match extract_identity(&state.config, &state.db, peer_ip, &headers) {
+        Ok(id) => id,
+        Err(err) => return err.into_http_response(),
+    };
+    audit_service_token(
+        &state.db,
+        &identity,
+        "GET /api/files/by-source",
+        Some(&query.source),
+    );
+
     match state.db.get_files_by_source(&query.source) {
-        Ok(files) => (StatusCode::OK, Json(json!(files))),
+        Ok(files) => {
+            let files: Vec<_> = if identity.is_service_token() {
+                let accessible_slugs: Vec<String> = state
+                    .db
+                    .list_accessible_shared_folders(&identity.user_id, &identity.groups)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| s.slug)
+                    .collect();
+                files
+                    .into_iter()
+                    .filter(|f| {
+                        Database::is_storage_path_accessible(
+                            &f.storage_path,
+                            &identity.user_id,
+                            &accessible_slugs,
+                        )
+                    })
+                    .collect()
+            } else {
+                files
+            };
+            (StatusCode::OK, Json(json!(files))).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("Erro ao consultar arquivos por origem: {}", e) })),
-        ),
+        )
+            .into_response(),
     }
 }
 
@@ -358,7 +481,7 @@ async fn search_handler(
     headers: HeaderMap,
     Query(query): Query<SearchQuery>,
 ) -> Response {
-    let identity = match extract_identity(&state.config, peer_ip, &headers) {
+    let identity = match extract_identity(&state.config, &state.db, peer_ip, &headers) {
         Ok(id) => id,
         Err(err) => return err.into_http_response(),
     };
@@ -373,6 +496,8 @@ async fn search_handler(
                 .into_response();
         }
     };
+
+    audit_service_token(&state.db, &identity, "GET /api/search", Some(&q));
 
     let accessible_slugs: Vec<String> = state
         .db
@@ -507,10 +632,13 @@ async fn create_share_handler(
     headers: HeaderMap,
     Json(payload): Json<CreateSharePayload>,
 ) -> Response {
-    let identity = match extract_identity(&state.config, peer_ip, &headers) {
+    let identity = match extract_identity(&state.config, &state.db, peer_ip, &headers) {
         Ok(id) => id,
         Err(err) => return err.into_http_response(),
     };
+    if let Err(resp) = ensure_not_service_token(&identity) {
+        return *resp;
+    }
 
     let clean_req = payload
         .storage_path
@@ -632,40 +760,52 @@ async fn create_share_handler(
 
 async fn revoke_share_handler(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
     Path(token): Path<String>,
-) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let share = state
-        .db
-        .get_share_by_token(&token)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-        })?
-        .ok_or_else(|| {
-            (
+) -> Response {
+    let identity = match extract_identity(&state.config, &state.db, peer_ip, &headers) {
+        Ok(id) => id,
+        Err(err) => return err.into_http_response(),
+    };
+    if let Err(resp) = ensure_not_service_token(&identity) {
+        return *resp;
+    }
+    let share = match state.db.get_share_by_token(&token) {
+        Ok(Some(share)) => share,
+        Ok(None) => {
+            return (
                 StatusCode::NOT_FOUND,
                 Json(json!({ "error": "Compartilhamento não encontrado" })),
             )
-        })?;
-
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
     let _ = state.fuxico.revoke_share(&share.fuxico_slug).await;
 
-    state.db.revoke_share(&token).map_err(|e| {
-        (
+    if let Err(e) = state.db.revoke_share(&token) {
+        return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
         )
-    })?;
+            .into_response();
+    }
 
-    Ok((
+    (
         StatusCode::OK,
         Json(json!({
             "success": true,
             "token": token
         })),
-    ))
+    )
+        .into_response()
 }
 
 async fn stream_share_handler(
@@ -741,10 +881,13 @@ async fn list_shared_folders_handler(
     PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
 ) -> Response {
-    let identity = match extract_identity(&state.config, peer_ip, &headers) {
+    let identity = match extract_identity(&state.config, &state.db, peer_ip, &headers) {
         Ok(id) => id,
         Err(err) => return err.into_http_response(),
     };
+    if let Err(resp) = ensure_not_service_token(&identity) {
+        return *resp;
+    }
     match state
         .db
         .list_accessible_shared_folders(&identity.user_id, &identity.groups)
@@ -764,10 +907,13 @@ async fn create_shared_folder_handler(
     headers: HeaderMap,
     Json(payload): Json<CreateSharedFolderPayload>,
 ) -> Response {
-    let identity = match extract_identity(&state.config, peer_ip, &headers) {
+    let identity = match extract_identity(&state.config, &state.db, peer_ip, &headers) {
         Ok(id) => id,
         Err(err) => return err.into_http_response(),
     };
+    if let Err(resp) = ensure_not_service_token(&identity) {
+        return *resp;
+    }
     let slug = payload.slug.trim();
     if !is_valid_share_slug(slug) {
         return (
@@ -803,10 +949,13 @@ async fn grant_shared_folder_acl_handler(
     Path(slug): Path<String>,
     Json(payload): Json<GrantSharedFolderAclPayload>,
 ) -> Response {
-    let identity = match extract_identity(&state.config, peer_ip, &headers) {
+    let identity = match extract_identity(&state.config, &state.db, peer_ip, &headers) {
         Ok(id) => id,
         Err(err) => return err.into_http_response(),
     };
+    if let Err(resp) = ensure_not_service_token(&identity) {
+        return *resp;
+    }
     if !matches!(payload.subject_type.as_str(), "user" | "group")
         || payload.subject_id.trim().is_empty()
     {

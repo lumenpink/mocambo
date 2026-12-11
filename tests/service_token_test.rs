@@ -17,7 +17,7 @@ fn sha256_hex(content: &[u8]) -> String {
 
 struct Fixture {
     _temp: TempDir,
-    config: Config,
+    _config: Config,
     db: Database,
     app: axum::Router,
     token: String,
@@ -107,7 +107,7 @@ async fn fixture() -> Fixture {
 
     Fixture {
         _temp: temp,
-        config,
+        _config: config,
         db,
         app,
         token: created.token,
