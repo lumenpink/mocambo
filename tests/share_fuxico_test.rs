@@ -1,4 +1,5 @@
 use axum::extract::Path as AxumPath;
+use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::routing::{delete as axum_delete, post};
 use axum::{Json, Router};
@@ -7,6 +8,7 @@ use mocambo::config::Config;
 use mocambo::db::Database;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::sync::Arc;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
@@ -14,15 +16,31 @@ use tokio::net::TcpListener;
 struct MockFuxicoState {
     share_calls: AtomicUsize,
     delete_calls: AtomicUsize,
+    validation_headers: Mutex<Vec<Option<String>>>,
+}
+
+impl MockFuxicoState {
+    fn new() -> Self {
+        Self {
+            share_calls: AtomicUsize::new(0),
+            delete_calls: AtomicUsize::new(0),
+            validation_headers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn record_validation_header(&self, headers: &HeaderMap) {
+        let value = headers
+            .get("x-mocambo-validation-token")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        self.validation_headers.lock().unwrap().push(value);
+    }
 }
 
 #[tokio::test]
 async fn test_fuxico_share_lifecycle_and_internal_streaming() {
     // 1. Iniciar Mock Server do Fuxico
-    let mock_state = Arc::new(MockFuxicoState {
-        share_calls: AtomicUsize::new(0),
-        delete_calls: AtomicUsize::new(0),
-    });
+    let mock_state = Arc::new(MockFuxicoState::new());
 
     let mock_app_state = mock_state.clone();
     let mock_fuxico_router = Router::new()
@@ -30,10 +48,11 @@ async fn test_fuxico_share_lifecycle_and_internal_streaming() {
             "/api/mocambo/share",
             post({
                 let state = mock_app_state.clone();
-                move |Json(body): Json<Value>| {
+                move |headers: HeaderMap, Json(body): Json<Value>| {
                     let state = state.clone();
                     async move {
                         state.share_calls.fetch_add(1, Ordering::SeqCst);
+                        state.record_validation_header(&headers);
                         assert_eq!(body["file_name"], "relatorio.pdf");
                         assert!(body["mocambo_token"]
                             .as_str()
@@ -60,10 +79,11 @@ async fn test_fuxico_share_lifecycle_and_internal_streaming() {
             "/api/mocambo/share/{slug}",
             axum_delete({
                 let state = mock_app_state.clone();
-                move |AxumPath(slug): AxumPath<String>| {
+                move |headers: HeaderMap, AxumPath(slug): AxumPath<String>| {
                     let state = state.clone();
                     async move {
                         state.delete_calls.fetch_add(1, Ordering::SeqCst);
+                        state.record_validation_header(&headers);
                         assert_eq!(slug, "fux-moca-slug");
                         (
                             StatusCode::OK,
@@ -143,6 +163,10 @@ async fn test_fuxico_share_lifecycle_and_internal_streaming() {
     assert!(token.starts_with("moca_tok_"));
 
     assert_eq!(mock_state.share_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        mock_state.validation_headers.lock().unwrap().as_slice(),
+        [Some("validacao-teste".to_string())]
+    );
 
     // 5. Teste: Streaming Interno via GET /api/internal/stream/{token}
     let stream_res = client
@@ -173,6 +197,13 @@ async fn test_fuxico_share_lifecycle_and_internal_streaming() {
 
     assert_eq!(del_res.status(), reqwest::StatusCode::OK);
     assert_eq!(mock_state.delete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        mock_state.validation_headers.lock().unwrap().as_slice(),
+        [
+            Some("validacao-teste".to_string()),
+            Some("validacao-teste".to_string())
+        ]
+    );
 
     // 7. Teste: Streaming pós-revogação deve retornar 404 ou 410
     let stream_after_res = client
@@ -239,10 +270,7 @@ async fn test_share_nonexistent_file_and_invalid_token() {
 
 #[tokio::test]
 async fn test_webdav_delete_revokes_active_share() {
-    let mock_state = Arc::new(MockFuxicoState {
-        share_calls: AtomicUsize::new(0),
-        delete_calls: AtomicUsize::new(0),
-    });
+    let mock_state = Arc::new(MockFuxicoState::new());
 
     let mock_app_state = mock_state.clone();
     let mock_fuxico_router = Router::new()
@@ -356,4 +384,21 @@ async fn test_webdav_delete_revokes_active_share() {
     let share_record = db.get_share_by_token(&token).unwrap().unwrap();
     assert_eq!(share_record.status, "revoked");
     assert_eq!(mock_state.delete_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_validation_token_fallback_para_fuxico_api_token() {
+    let temp = tempdir().unwrap();
+    let mut config = Config::new_for_test(temp.path());
+
+    // Sem dedicado nem legado: nada a enviar (Fuxico recusa).
+    assert_eq!(config.fuxico_validation_token_resolved(), "");
+
+    // Fallback de migração: usa o token legado.
+    config.fuxico_api_token = "legado".to_string();
+    assert_eq!(config.fuxico_validation_token_resolved(), "legado");
+
+    // Dedicado prevalece sobre o legado.
+    config.fuxico_validation_token = "dedicado".to_string();
+    assert_eq!(config.fuxico_validation_token_resolved(), "dedicado");
 }
