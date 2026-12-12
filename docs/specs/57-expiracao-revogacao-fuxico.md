@@ -4,7 +4,7 @@
 - Relacionado: [lumen/fuxico#65](https://gambi.2lp.in/lumen/fuxico/issues/65)
   (regra completa e tabela de divergências na spec
   `65-expiracao-revogacao-mocambo.md` do Fuxico)
-- Status: implementando
+- Status: implementado
 - Data: 2026-12-12
 - Autoria: Lumen Pink & Blau
 
