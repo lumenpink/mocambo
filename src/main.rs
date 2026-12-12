@@ -18,7 +18,7 @@ fn run_service_token_cli(args: &[String]) -> Result<bool, Box<dyn std::error::Er
         return Ok(false);
     }
 
-    let mut user = "blau".to_string();
+    let mut user: Option<String> = None;
     let mut name: Option<String> = None;
     let mut scope = ServiceTokenScope::Read;
     let mut groups: Vec<String> = Vec::new();
@@ -33,7 +33,7 @@ fn run_service_token_cli(args: &[String]) -> Result<bool, Box<dyn std::error::Er
                 .ok_or_else(|| format!("{arg} exige um valor"))
         };
         match arg.as_str() {
-            "--user" => user = value()?,
+            "--user" => user = Some(value()?),
             "--name" => name = Some(value()?),
             "--scope" => scope = ServiceTokenScope::from_str(&value()?)?,
             "--groups" => {
@@ -49,6 +49,9 @@ fn run_service_token_cli(args: &[String]) -> Result<bool, Box<dyn std::error::Er
             other => return Err(format!("argumento desconhecido: {other}").into()),
         }
     }
+
+    // Identidade de token é decisão de segurança: sem padrão silencioso.
+    let user = user.ok_or_else(|| format!("--user é obrigatório para {command}"))?;
 
     let config = Config::from_env();
     let db = Database::init(&config.db_path)?;
