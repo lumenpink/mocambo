@@ -12,26 +12,33 @@ use std::io::Read;
 pub const SERVICE_TOKEN_PREFIX: &str = "moca_svc_";
 pub const DEFAULT_EXPIRY_DAYS: u64 = 365;
 
-/// Escopo de um token de serviço. Na v1 só existe `read`; escopos de
-/// escrita, se um dia existirem, serão variantes separadas.
+/// Escopo de um token de serviço. `read` só lê; `rw` lê e escreve dentro
+/// do escopo da identidade (espaço próprio + ACLs), nunca fora dele.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ServiceTokenScope {
     Read,
+    Rw,
 }
 
 impl ServiceTokenScope {
     pub fn as_str(&self) -> &'static str {
         match self {
             ServiceTokenScope::Read => "read",
+            ServiceTokenScope::Rw => "rw",
         }
     }
 
     pub fn from_db(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "read" => Some(ServiceTokenScope::Read),
+            "rw" => Some(ServiceTokenScope::Rw),
             _ => None,
         }
+    }
+
+    pub fn can_write(&self) -> bool {
+        matches!(self, ServiceTokenScope::Rw)
     }
 }
 
