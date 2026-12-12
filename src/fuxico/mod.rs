@@ -29,10 +29,11 @@ pub struct FuxicoClient {
     client: Client,
     base_url: String,
     token: String,
+    validation_token: String,
 }
 
 impl FuxicoClient {
-    pub fn new(base_url: String, token: String) -> Self {
+    pub fn new(base_url: String, token: String, validation_token: String) -> Self {
         let is_loopback = base_url.contains("127.0.0.1") || base_url.contains("localhost");
         let client = if is_loopback {
             Client::builder()
@@ -46,6 +47,7 @@ impl FuxicoClient {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
+            validation_token,
         }
     }
 
@@ -57,6 +59,9 @@ impl FuxicoClient {
         let mut builder = self.client.post(&url).json(req);
         if !self.token.is_empty() {
             builder = builder.bearer_auth(&self.token);
+        }
+        if !self.validation_token.is_empty() {
+            builder = builder.header("X-Mocambo-Validation-Token", &self.validation_token);
         }
 
         let resp = builder.send().await?;
@@ -78,6 +83,9 @@ impl FuxicoClient {
         let mut builder = self.client.delete(&url);
         if !self.token.is_empty() {
             builder = builder.bearer_auth(&self.token);
+        }
+        if !self.validation_token.is_empty() {
+            builder = builder.header("X-Mocambo-Validation-Token", &self.validation_token);
         }
 
         let resp = builder.send().await?;
