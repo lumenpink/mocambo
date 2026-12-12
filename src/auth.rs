@@ -6,12 +6,23 @@ use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::config::Config;
+use crate::db::Database;
+use crate::service_tokens::{bearer_service_token, VerifiedServiceToken};
 
 /// Identidade extraída dos cabeçalhos confiáveis de autenticação.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestIdentity {
     pub user_id: String,
     pub groups: Vec<String>,
+    /// Presente quando a identidade veio de um token de serviço (#49).
+    /// Nesse caso vale o escopo do token: somente leitura.
+    pub service_token: Option<VerifiedServiceToken>,
+}
+
+impl RequestIdentity {
+    pub fn is_service_token(&self) -> bool {
+        self.service_token.is_some()
+    }
 }
 
 /// Erros de autenticação/autorização de proxy e usuária.
@@ -20,6 +31,7 @@ pub enum AuthError {
     UntrustedProxy,
     InvalidUsername,
     Unauthenticated,
+    InvalidServiceToken,
 }
 
 impl AuthError {
@@ -36,7 +48,59 @@ impl AuthError {
             AuthError::Unauthenticated => {
                 (StatusCode::UNAUTHORIZED, "Autenticação necessária").into_response()
             }
+            AuthError::InvalidServiceToken => (
+                StatusCode::UNAUTHORIZED,
+                "Token de serviço inválido ou expirado",
+            )
+                .into_response(),
         }
+    }
+}
+
+/// Identidade apenas quando um token de serviço é apresentado.
+///
+/// Para rotas que historicamente não extraíam identidade (check, sources,
+/// S3, revoke de share): sem token, o comportamento antigo fica intacto
+/// mesmo com `require_auth`; com token apresentado, vale o fail-closed.
+pub fn service_token_identity(
+    db: &Database,
+    headers: &HeaderMap,
+) -> Result<Option<RequestIdentity>, AuthError> {
+    match bearer_service_token(headers) {
+        None => Ok(None),
+        Some(raw_token) => match db.verify_service_token(&raw_token) {
+            Some(verified) => Ok(Some(RequestIdentity {
+                user_id: verified.user_id.clone(),
+                groups: verified.groups.clone(),
+                service_token: Some(verified),
+            })),
+            None => Err(AuthError::InvalidServiceToken),
+        },
+    }
+}
+
+/// Guarda de escopo: rota fora do escopo `read` recusa token de serviço
+/// com `403`. Identidade comum (Remote-User) passa direto.
+pub fn ensure_not_service_token(identity: &RequestIdentity) -> Result<(), Box<Response>> {
+    if identity.is_service_token() {
+        Err(Box::new(
+            (StatusCode::FORBIDDEN, "Token de serviço é somente leitura").into_response(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Registra auditoria quando o acesso veio de token de serviço.
+/// Falha de auditoria não derruba a leitura.
+pub fn audit_service_token(
+    db: &Database,
+    identity: &RequestIdentity,
+    route: &str,
+    target: Option<&str>,
+) {
+    if let Some(token) = &identity.service_token {
+        let _ = db.audit_service_token_access(&token.id, route, target);
     }
 }
 
@@ -148,11 +212,27 @@ fn parse_groups(raw: &str) -> Vec<String> {
 }
 
 /// Extrai e valida identidade da usuária aplicando a guarda `trusted_proxy_cidrs`.
+///
+/// Token de serviço (`Authorization: Bearer moca_svc_...`, #49) tem precedência:
+/// se o formato é apresentado, ele precisa verificar — token inválido, expirado
+/// ou revogado é `401`, sem cair para o fallback Remote-User/`default`.
 pub fn extract_identity(
     config: &Config,
+    db: &Database,
     peer_ip: IpAddr,
     headers: &HeaderMap,
 ) -> Result<RequestIdentity, AuthError> {
+    if let Some(raw_token) = bearer_service_token(headers) {
+        return match db.verify_service_token(&raw_token) {
+            Some(verified) => Ok(RequestIdentity {
+                user_id: verified.user_id.clone(),
+                groups: verified.groups.clone(),
+                service_token: Some(verified),
+            }),
+            None => Err(AuthError::InvalidServiceToken),
+        };
+    }
+
     let remote_user = header_non_empty(headers, "remote-user")
         .or_else(|| header_non_empty(headers, "x-forwarded-user"));
     let remote_groups = header_non_empty(headers, "remote-groups");
@@ -169,6 +249,7 @@ pub fn extract_identity(
             return Ok(RequestIdentity {
                 user_id: raw_user.to_string(),
                 groups,
+                service_token: None,
             });
         }
     }
@@ -180,5 +261,6 @@ pub fn extract_identity(
     Ok(RequestIdentity {
         user_id: "default".to_string(),
         groups: Vec::new(),
+        service_token: None,
     })
 }

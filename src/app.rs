@@ -1,5 +1,5 @@
 use crate::api::{router as api_router, AppState};
-use crate::auth::{extract_identity, peer_ip_from_extensions};
+use crate::auth::{ensure_not_service_token, extract_identity, peer_ip_from_extensions};
 use crate::config::Config;
 use crate::db::Database;
 use crate::pipelines::start_pipeline_worker;
@@ -61,10 +61,14 @@ pub async fn create_app(
         let lock_system = lock_system.clone();
         async move {
             let peer_ip = peer_ip_from_extensions(req.extensions());
-            let identity = match extract_identity(&config, peer_ip, req.headers()) {
+            let identity = match extract_identity(&config, &db, peer_ip, req.headers()) {
                 Ok(id) => id,
                 Err(err) => return err.into_http_response(),
             };
+            // WebDAV está fora do escopo read do token de serviço (#49).
+            if let Err(resp) = ensure_not_service_token(&identity) {
+                return *resp;
+            }
 
             let rel_dav = dav_rel_path(req.uri().path());
             if matches!(req.method().as_str(), "DELETE" | "MOVE")

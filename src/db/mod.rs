@@ -226,7 +226,35 @@ impl Database {
              );
 
              CREATE INDEX IF NOT EXISTS idx_pipeline_jobs_status_next
-                 ON pipeline_jobs(status, next_run_at);",
+                 ON pipeline_jobs(status, next_run_at);
+
+             CREATE TABLE IF NOT EXISTS service_tokens (
+                 id TEXT PRIMARY KEY,
+                 user_id TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 scope TEXT NOT NULL,
+                 groups TEXT NOT NULL DEFAULT '',
+                 token_hash TEXT NOT NULL UNIQUE,
+                 created_at INTEGER NOT NULL,
+                 expires_at INTEGER NOT NULL,
+                 revoked INTEGER NOT NULL DEFAULT 0
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_service_tokens_hash
+                 ON service_tokens(token_hash);
+             CREATE INDEX IF NOT EXISTS idx_service_tokens_user
+                 ON service_tokens(user_id);
+
+             CREATE TABLE IF NOT EXISTS service_token_audit (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 token_id TEXT NOT NULL,
+                 route TEXT NOT NULL,
+                 target TEXT,
+                 created_at INTEGER NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_service_token_audit_token
+                 ON service_token_audit(token_id);",
         )?;
 
         // Recupera jobs que ficaram em 'processing' se o processo foi encerrado no meio
@@ -1284,6 +1312,206 @@ impl Database {
                 last_error: row.get(10)?,
                 created_at: row.get(11)?,
                 updated_at: row.get(12)?,
+            })
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    // --- Token de serviço somente leitura (ticket #49) ---
+
+    /// Cria um token de serviço e devolve o valor em claro uma única vez.
+    /// No banco fica só o hash SHA-256.
+    pub fn create_service_token(
+        &self,
+        user_id: &str,
+        name: &str,
+        scope: crate::service_tokens::ServiceTokenScope,
+        groups: &[String],
+        expires_in_days: Option<u64>,
+    ) -> Result<crate::service_tokens::CreatedServiceToken, rusqlite::Error> {
+        use crate::service_tokens::{
+            generate_token, generate_token_id, hash_token, CreatedServiceToken, DEFAULT_EXPIRY_DAYS,
+        };
+
+        let io_err = |e: std::io::Error| {
+            rusqlite::Error::InvalidParameterName(format!("entropia indisponível: {e}"))
+        };
+        let raw_token = generate_token().map_err(io_err)?;
+        let id = generate_token_id().map_err(io_err)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let days = expires_in_days.unwrap_or(DEFAULT_EXPIRY_DAYS);
+        let expires_at = now.saturating_add((days as i64).saturating_mul(86_400));
+
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO service_tokens
+                 (id, user_id, name, scope, groups, token_hash, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                user_id,
+                name,
+                scope.as_str(),
+                groups.join(","),
+                hash_token(&raw_token),
+                now,
+                expires_at
+            ],
+        )?;
+
+        Ok(CreatedServiceToken {
+            id,
+            token: raw_token,
+            expires_at,
+        })
+    }
+
+    /// Valida um token pelo hash, checando revogação e expiração.
+    pub fn verify_service_token(
+        &self,
+        raw_token: &str,
+    ) -> Option<crate::service_tokens::VerifiedServiceToken> {
+        use crate::service_tokens::{hash_token, ServiceTokenScope, VerifiedServiceToken};
+
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, user_id, scope, groups, expires_at, revoked
+                 FROM service_tokens WHERE token_hash = ?1",
+                params![hash_token(raw_token)],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                },
+            )
+            .ok()?;
+
+        let (id, user_id, scope_raw, groups_raw, expires_at, revoked) = row;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        if revoked != 0 || now >= expires_at {
+            return None;
+        }
+        let scope = ServiceTokenScope::from_db(&scope_raw)?;
+        let groups = groups_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        Some(VerifiedServiceToken {
+            id,
+            user_id,
+            scope,
+            groups,
+        })
+    }
+
+    pub fn list_service_tokens(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<crate::service_tokens::ServiceTokenInfo>, rusqlite::Error> {
+        use crate::service_tokens::{ServiceTokenInfo, ServiceTokenScope};
+
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, user_id, name, scope, groups, created_at, expires_at, revoked
+             FROM service_tokens WHERE user_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![user_id], |row| {
+            let scope_raw: String = row.get(3)?;
+            let groups_raw: String = row.get(4)?;
+            Ok(ServiceTokenInfo {
+                id: row.get(0)?,
+                user_id: row.get(1)?,
+                name: row.get(2)?,
+                scope: ServiceTokenScope::from_db(&scope_raw).unwrap_or(ServiceTokenScope::Read),
+                groups: groups_raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                created_at: row.get(5)?,
+                expires_at: row.get(6)?,
+                revoked: row.get::<_, i64>(7)? != 0,
+            })
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    /// Revoga um token da usuária. Retorna `false` se ele não existir.
+    pub fn revoke_service_token(
+        &self,
+        user_id: &str,
+        token_id: &str,
+    ) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE service_tokens SET revoked = 1 WHERE user_id = ?1 AND id = ?2",
+            params![user_id, token_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Registra um acesso autenticado por token, sem conteúdo e sem o token.
+    pub fn audit_service_token_access(
+        &self,
+        token_id: &str,
+        route: &str,
+        target: Option<&str>,
+    ) -> Result<(), rusqlite::Error> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO service_token_audit (token_id, route, target, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![token_id, route, target, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_service_token_audit(
+        &self,
+        token_id: &str,
+    ) -> Result<Vec<crate::service_tokens::ServiceTokenAuditEntry>, rusqlite::Error> {
+        use crate::service_tokens::ServiceTokenAuditEntry;
+
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, token_id, route, target, created_at
+             FROM service_token_audit WHERE token_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![token_id], |row| {
+            Ok(ServiceTokenAuditEntry {
+                id: row.get(0)?,
+                token_id: row.get(1)?,
+                route: row.get(2)?,
+                target: row.get(3)?,
+                created_at: row.get(4)?,
             })
         })?;
         let mut list = Vec::new();
