@@ -3,7 +3,7 @@
 - Ticket: [lumen/mocambo#55](https://gambi.2lp.in/lumen/mocambo/issues/55)
 - Relacionado: [lumen/fuxico#64](https://gambi.2lp.in/lumen/fuxico/issues/64)
   (verificação no Fuxico; spec `64-token-validacao-mocambo.md` lá)
-- Status: implementando
+- Status: implementado
 - Data: 2026-12-12
 - Autoria: Lumen Pink & Blau
 
