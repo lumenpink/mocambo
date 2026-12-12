@@ -387,3 +387,77 @@ async fn test_service_token_access_is_audited() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_no_token_behavior_unchanged_with_require_auth() {
+    // Rotas que antes não extraíam identidade (check, sources, S3, revoke
+    // de share) mantêm o comportamento sem token mesmo com require_auth:
+    // a guarda do token de serviço só age quando o token é apresentado.
+    let temp = TempDir::new().unwrap();
+    let mut config = Config::new_for_test(temp.path());
+    config.require_auth = true;
+    let db = Database::init(&config.db_path).unwrap();
+
+    let content = "documento azul sem token";
+    let hash = seed_file(
+        &config,
+        &db,
+        "lumen",
+        "users/lumen/notas/azul.txt",
+        config.user_dir("lumen").join("notas/azul.txt"),
+        content,
+    )
+    .await;
+
+    let app = create_app(config.clone(), db.clone()).await.unwrap();
+
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/api/files/check/{hash}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "check sem token");
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/files/sources")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "sources sem token");
+
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/s3/bucket/chave.txt")
+        .body(Body::from("conteudo s3"))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "S3 PUT sem token");
+
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/api/shares/token-inexistente")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::NOT_FOUND,
+        "revoke share sem token"
+    );
+
+    // Com token inválido apresentado, continua fail-closed.
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/api/files/check/{hash}"))
+        .header("Authorization", "Bearer moca_svc_tokeninvalido")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::UNAUTHORIZED,
+        "check com token inválido"
+    );
+}

@@ -57,6 +57,28 @@ impl AuthError {
     }
 }
 
+/// Identidade apenas quando um token de serviço é apresentado.
+///
+/// Para rotas que historicamente não extraíam identidade (check, sources,
+/// S3, revoke de share): sem token, o comportamento antigo fica intacto
+/// mesmo com `require_auth`; com token apresentado, vale o fail-closed.
+pub fn service_token_identity(
+    db: &Database,
+    headers: &HeaderMap,
+) -> Result<Option<RequestIdentity>, AuthError> {
+    match bearer_service_token(headers) {
+        None => Ok(None),
+        Some(raw_token) => match db.verify_service_token(&raw_token) {
+            Some(verified) => Ok(Some(RequestIdentity {
+                user_id: verified.user_id.clone(),
+                groups: verified.groups.clone(),
+                service_token: Some(verified),
+            })),
+            None => Err(AuthError::InvalidServiceToken),
+        },
+    }
+}
+
 /// Guarda de escopo: rota fora do escopo `read` recusa token de serviço
 /// com `403`. Identidade comum (Remote-User) passa direto.
 pub fn ensure_not_service_token(identity: &RequestIdentity) -> Result<(), Box<Response>> {

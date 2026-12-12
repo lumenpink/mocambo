@@ -1,5 +1,6 @@
 use crate::auth::{
-    audit_service_token, ensure_not_service_token, extract_identity, is_valid_username, PeerIp,
+    audit_service_token, ensure_not_service_token, extract_identity, is_valid_username,
+    service_token_identity, PeerIp, RequestIdentity,
 };
 use crate::config::Config;
 use crate::db::{is_valid_share_slug, Database, SharePermission, ShareRecord};
@@ -124,10 +125,10 @@ async fn healthcheck() -> impl IntoResponse {
 /// sem vazar existência. Identidade comum mantém o comportamento atual.
 fn resolve_checked_file(
     state: &AppState,
-    identity: &crate::auth::RequestIdentity,
+    identity: Option<&RequestIdentity>,
     hash: &str,
 ) -> Option<crate::db::FileRecord> {
-    if identity.is_service_token() {
+    if let Some(identity) = identity.filter(|id| id.is_service_token()) {
         let accessible_slugs: Vec<String> = state
             .db
             .list_accessible_shared_folders(&identity.user_id, &identity.groups)
@@ -147,16 +148,17 @@ fn resolve_checked_file(
 
 async fn check_file_head(
     State(state): State<AppState>,
-    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(hash): Path<String>,
 ) -> Response {
-    let identity = match extract_identity(&state.config, &state.db, peer_ip, &headers) {
+    let identity = match service_token_identity(&state.db, &headers) {
         Ok(id) => id,
         Err(err) => return err.into_http_response(),
     };
-    audit_service_token(&state.db, &identity, "GET /api/files/check", Some(&hash));
-    match resolve_checked_file(&state, &identity, &hash) {
+    if let Some(identity) = &identity {
+        audit_service_token(&state.db, identity, "GET /api/files/check", Some(&hash));
+    }
+    match resolve_checked_file(&state, identity.as_ref(), &hash) {
         Some(_) => StatusCode::OK.into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -164,16 +166,17 @@ async fn check_file_head(
 
 async fn check_file_get(
     State(state): State<AppState>,
-    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(hash): Path<String>,
 ) -> Response {
-    let identity = match extract_identity(&state.config, &state.db, peer_ip, &headers) {
+    let identity = match service_token_identity(&state.db, &headers) {
         Ok(id) => id,
         Err(err) => return err.into_http_response(),
     };
-    audit_service_token(&state.db, &identity, "GET /api/files/check", Some(&hash));
-    match resolve_checked_file(&state, &identity, &hash) {
+    if let Some(identity) = &identity {
+        audit_service_token(&state.db, identity, "GET /api/files/check", Some(&hash));
+    }
+    match resolve_checked_file(&state, identity.as_ref(), &hash) {
         Some(record) => (
             StatusCode::OK,
             Json(json!({
@@ -376,18 +379,16 @@ async fn dedup_file_handler(
         .into_response()
 }
 
-async fn get_sources_handler(
-    State(state): State<AppState>,
-    PeerIp(peer_ip): PeerIp,
-    headers: HeaderMap,
-) -> Response {
-    let identity = match extract_identity(&state.config, &state.db, peer_ip, &headers) {
+async fn get_sources_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let identity = match service_token_identity(&state.db, &headers) {
         Ok(id) => id,
         Err(err) => return err.into_http_response(),
     };
-    audit_service_token(&state.db, &identity, "GET /api/files/sources", None);
+    if let Some(identity) = &identity {
+        audit_service_token(&state.db, identity, "GET /api/files/sources", None);
+    }
 
-    if identity.is_service_token() {
+    if let Some(identity) = identity.filter(|id| id.is_service_token()) {
         // Origens só dos arquivos dentro do escopo do token.
         let accessible_slugs: Vec<String> = state
             .db
@@ -427,24 +428,26 @@ async fn get_sources_handler(
 
 async fn get_files_by_source_handler(
     State(state): State<AppState>,
-    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Query(query): Query<SourceQuery>,
 ) -> Response {
-    let identity = match extract_identity(&state.config, &state.db, peer_ip, &headers) {
+    let identity = match service_token_identity(&state.db, &headers) {
         Ok(id) => id,
         Err(err) => return err.into_http_response(),
     };
-    audit_service_token(
-        &state.db,
-        &identity,
-        "GET /api/files/by-source",
-        Some(&query.source),
-    );
+    if let Some(identity) = &identity {
+        audit_service_token(
+            &state.db,
+            identity,
+            "GET /api/files/by-source",
+            Some(&query.source),
+        );
+    }
 
     match state.db.get_files_by_source(&query.source) {
         Ok(files) => {
-            let files: Vec<_> = if identity.is_service_token() {
+            let files: Vec<_> = if let Some(identity) = identity.filter(|id| id.is_service_token())
+            {
                 let accessible_slugs: Vec<String> = state
                     .db
                     .list_accessible_shared_folders(&identity.user_id, &identity.groups)
@@ -760,16 +763,17 @@ async fn create_share_handler(
 
 async fn revoke_share_handler(
     State(state): State<AppState>,
-    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(token): Path<String>,
 ) -> Response {
-    let identity = match extract_identity(&state.config, &state.db, peer_ip, &headers) {
+    let identity = match service_token_identity(&state.db, &headers) {
         Ok(id) => id,
         Err(err) => return err.into_http_response(),
     };
-    if let Err(resp) = ensure_not_service_token(&identity) {
-        return *resp;
+    if let Some(identity) = &identity {
+        if let Err(resp) = ensure_not_service_token(identity) {
+            return *resp;
+        }
     }
     let share = match state.db.get_share_by_token(&token) {
         Ok(Some(share)) => share,

@@ -10,17 +10,14 @@ use std::path::{Path as StdPath, PathBuf};
 use tokio_util::io::ReaderStream;
 
 use crate::api::AppState;
-use crate::auth::{ensure_not_service_token, extract_identity, PeerIp};
+use crate::auth::{ensure_not_service_token, service_token_identity};
 
 /// S3 está fora do escopo `read` do token de serviço (#49):
 /// token válido recebe `403`, token inválido recebe `401`.
-fn reject_service_token(
-    state: &AppState,
-    peer_ip: std::net::IpAddr,
-    headers: &HeaderMap,
-) -> Option<Response> {
-    match extract_identity(&state.config, &state.db, peer_ip, headers) {
-        Ok(identity) => ensure_not_service_token(&identity).err().map(|r| *r),
+fn reject_service_token(state: &AppState, headers: &HeaderMap) -> Option<Response> {
+    match service_token_identity(&state.db, headers) {
+        Ok(Some(identity)) => ensure_not_service_token(&identity).err().map(|r| *r),
+        Ok(None) => None,
         Err(err) => Some(err.into_http_response()),
     }
 }
@@ -35,12 +32,11 @@ pub struct ListObjectsQuery {
 /// PUT /s3/{bucket}/{*key} — PutObject S3 compatível
 pub async fn s3_put_object_handler(
     State(state): State<AppState>,
-    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path((bucket, key)): Path<(String, String)>,
     body: Body,
 ) -> Response {
-    if let Some(resp) = reject_service_token(&state, peer_ip, &headers) {
+    if let Some(resp) = reject_service_token(&state, &headers) {
         return resp;
     }
     if bucket.contains("..") || key.contains("..") {
@@ -112,11 +108,10 @@ pub async fn s3_put_object_handler(
 /// GET /s3/{bucket}/{*key} — GetObject S3 compatível
 pub async fn s3_get_object_handler(
     State(state): State<AppState>,
-    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path((bucket, key)): Path<(String, String)>,
 ) -> Response {
-    if let Some(resp) = reject_service_token(&state, peer_ip, &headers) {
+    if let Some(resp) = reject_service_token(&state, &headers) {
         return resp;
     }
     if bucket.contains("..") || key.contains("..") {
@@ -201,11 +196,10 @@ pub async fn s3_get_object_handler(
 /// DELETE /s3/{bucket}/{*key} — DeleteObject S3 compatível
 pub async fn s3_delete_object_handler(
     State(state): State<AppState>,
-    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path((bucket, key)): Path<(String, String)>,
 ) -> Response {
-    if let Some(resp) = reject_service_token(&state, peer_ip, &headers) {
+    if let Some(resp) = reject_service_token(&state, &headers) {
         return resp;
     }
     if bucket.contains("..") || key.contains("..") {
@@ -228,12 +222,11 @@ pub async fn s3_delete_object_handler(
 /// GET /s3/{bucket} — ListObjectsV2 S3 compatível
 pub async fn s3_list_objects_v2_handler(
     State(state): State<AppState>,
-    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(bucket): Path<String>,
     Query(query): Query<ListObjectsQuery>,
 ) -> Response {
-    if let Some(resp) = reject_service_token(&state, peer_ip, &headers) {
+    if let Some(resp) = reject_service_token(&state, &headers) {
         return resp;
     }
     if bucket.contains("..") {
