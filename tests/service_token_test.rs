@@ -461,3 +461,227 @@ async fn test_no_token_behavior_unchanged_with_require_auth() {
         "check com token inválido"
     );
 }
+
+// --- Escopo rw (ticket #51) ---
+
+async fn rw_token(fx: &Fixture) -> String {
+    fx.db
+        .create_service_token("blau", "blau-rw", ServiceTokenScope::Rw, &[], None)
+        .unwrap()
+        .token
+}
+
+#[tokio::test]
+async fn test_rw_token_verifies_with_rw_scope() {
+    let fx = fixture().await;
+    let token = rw_token(&fx).await;
+    let verified = fx.db.verify_service_token(&token).unwrap();
+    assert_eq!(verified.scope, ServiceTokenScope::Rw);
+    assert_eq!(
+        "rw".parse::<ServiceTokenScope>().unwrap(),
+        ServiceTokenScope::Rw
+    );
+}
+
+#[tokio::test]
+async fn test_webdav_write_with_rw_token() {
+    let fx = fixture().await;
+    let auth = format!("Bearer {}", rw_token(&fx).await);
+
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/dav/notas/novo.txt")
+        .header("Authorization", &auth)
+        .body(Body::from("escrito pela blau"))
+        .unwrap();
+    let res = fx.app.clone().oneshot(req).await.unwrap();
+    assert!(
+        res.status().is_success(),
+        "PUT WebDAV com token rw: {}",
+        res.status()
+    );
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/raw/notas/novo.txt")
+        .header("Authorization", &auth)
+        .body(Body::empty())
+        .unwrap();
+    let res = fx.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], b"escrito pela blau");
+
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/dav/notas/novo.txt")
+        .header("Authorization", &auth)
+        .body(Body::empty())
+        .unwrap();
+    let res = fx.app.clone().oneshot(req).await.unwrap();
+    assert!(
+        res.status().is_success(),
+        "DELETE WebDAV com token rw: {}",
+        res.status()
+    );
+}
+
+#[tokio::test]
+async fn test_webdav_write_in_ro_shared_folder_is_refused() {
+    let fx = fixture().await;
+    let auth = format!("Bearer {}", rw_token(&fx).await);
+
+    // "cofre" é compartilhada com a blau em modo ro na fixture.
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/dav/Compartilhados/cofre/invasao.txt")
+        .header("Authorization", &auth)
+        .body(Body::from("nao deveria gravar"))
+        .unwrap();
+    let res = fx.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::FORBIDDEN,
+        "PUT em pasta ro com token rw deve ser recusado"
+    );
+}
+
+#[tokio::test]
+async fn test_api_writes_with_rw_token() {
+    let fx = fixture().await;
+    let auth = format!("Bearer {}", rw_token(&fx).await);
+
+    // Dedup no próprio espaço
+    let payload = json!({
+        "sha256": fx.blau_hash,
+        "storage_path": "/dav/notas/copia.txt",
+        "file_name": "copia.txt"
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/files/dedup")
+        .header("content-type", "application/json")
+        .header("Authorization", &auth)
+        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+        .unwrap();
+    let res = fx.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED, "dedup com token rw");
+
+    // Criar pasta compartilhada
+    let payload = json!({ "slug": "da-blau", "display_name": "Da Blau" });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/shared-folders")
+        .header("content-type", "application/json")
+        .header("Authorization", &auth)
+        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+        .unwrap();
+    let res = fx.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::CREATED,
+        "criar pasta compartilhada com token rw"
+    );
+
+    // Grant de ACL na pasta recém-criada (blau é dona rw)
+    let payload = json!({
+        "subject_type": "user",
+        "subject_id": "lumen",
+        "permission": "ro"
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/shared-folders/da-blau/acl")
+        .header("content-type", "application/json")
+        .header("Authorization", &auth)
+        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+        .unwrap();
+    let res = fx.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "grant ACL com token rw");
+
+    // Listar compartilhadas
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/shared-folders")
+        .header("Authorization", &auth)
+        .body(Body::empty())
+        .unwrap();
+    let res = fx.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "listar com token rw");
+    let data = body_json(res).await;
+    let slugs: Vec<&str> = data
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["slug"].as_str())
+        .collect();
+    assert!(slugs.contains(&"cofre"));
+    assert!(slugs.contains(&"da-blau"));
+}
+
+#[tokio::test]
+async fn test_revoke_share_with_rw_token_respects_owner() {
+    let fx = fixture().await;
+    let auth = format!("Bearer {}", rw_token(&fx).await);
+
+    let mk_share = |id: &str, token: &str, owner: &str| mocambo::db::ShareRecord {
+        id: id.to_string(),
+        token: token.to_string(),
+        user_id: owner.to_string(),
+        storage_path: format!("users/{owner}/notas/azul.txt"),
+        fuxico_slug: format!("slug-{id}"),
+        fuxico_url: format!("https://fuxico.exemplo/{id}"),
+        created_at: 0,
+        expires_at: None,
+        status: "active".to_string(),
+    };
+    fx.db
+        .create_share(&mk_share("share-blau", "moca_tok_blau", "blau"))
+        .unwrap();
+    fx.db
+        .create_share(&mk_share("share-lumen", "moca_tok_lumen", "lumen"))
+        .unwrap();
+
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/api/shares/moca_tok_lumen")
+        .header("Authorization", &auth)
+        .body(Body::empty())
+        .unwrap();
+    let res = fx.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::FORBIDDEN,
+        "revogar share de outra usuária com token rw"
+    );
+
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/api/shares/moca_tok_blau")
+        .header("Authorization", &auth)
+        .body(Body::empty())
+        .unwrap();
+    let res = fx.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::OK,
+        "revogar share própria com token rw"
+    );
+}
+
+#[tokio::test]
+async fn test_s3_still_refuses_rw_token() {
+    let fx = fixture().await;
+    let auth = format!("Bearer {}", rw_token(&fx).await);
+
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/s3/bucket/chave.txt")
+        .header("Authorization", &auth)
+        .body(Body::from("tentativa s3"))
+        .unwrap();
+    let res = fx.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN, "S3 com token rw");
+}

@@ -1,5 +1,5 @@
 use crate::auth::{
-    audit_service_token, ensure_not_service_token, extract_identity, is_valid_username,
+    audit_service_token, ensure_write_allowed, extract_identity, is_valid_username,
     service_token_identity, PeerIp, RequestIdentity,
 };
 use crate::config::Config;
@@ -215,9 +215,16 @@ async fn dedup_file_handler(
         Ok(id) => id,
         Err(err) => return err.into_http_response(),
     };
-    if let Err(resp) = ensure_not_service_token(&identity) {
+    if let Err(resp) = ensure_write_allowed(&identity) {
         return *resp;
     }
+
+    audit_service_token(
+        &state.db,
+        &identity,
+        "POST /api/files/dedup",
+        Some(&payload.storage_path),
+    );
 
     if payload.storage_path.contains("..") {
         return (
@@ -639,9 +646,16 @@ async fn create_share_handler(
         Ok(id) => id,
         Err(err) => return err.into_http_response(),
     };
-    if let Err(resp) = ensure_not_service_token(&identity) {
+    if let Err(resp) = ensure_write_allowed(&identity) {
         return *resp;
     }
+
+    audit_service_token(
+        &state.db,
+        &identity,
+        "POST /api/shares",
+        Some(&payload.storage_path),
+    );
 
     let clean_req = payload
         .storage_path
@@ -771,7 +785,7 @@ async fn revoke_share_handler(
         Err(err) => return err.into_http_response(),
     };
     if let Some(identity) = &identity {
-        if let Err(resp) = ensure_not_service_token(identity) {
+        if let Err(resp) = ensure_write_allowed(identity) {
             return *resp;
         }
     }
@@ -792,6 +806,22 @@ async fn revoke_share_handler(
                 .into_response()
         }
     };
+    if let Some(identity) = &identity {
+        audit_service_token(
+            &state.db,
+            identity,
+            "DELETE /api/shares",
+            Some(&share.storage_path),
+        );
+        if share.user_id != identity.user_id {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Share pertence a outra usuária" })),
+            )
+                .into_response();
+        }
+    }
+
     let _ = state.fuxico.revoke_share(&share.fuxico_slug).await;
 
     if let Err(e) = state.db.revoke_share(&token) {
@@ -889,7 +919,7 @@ async fn list_shared_folders_handler(
         Ok(id) => id,
         Err(err) => return err.into_http_response(),
     };
-    if let Err(resp) = ensure_not_service_token(&identity) {
+    if let Err(resp) = ensure_write_allowed(&identity) {
         return *resp;
     }
     match state
@@ -915,9 +945,15 @@ async fn create_shared_folder_handler(
         Ok(id) => id,
         Err(err) => return err.into_http_response(),
     };
-    if let Err(resp) = ensure_not_service_token(&identity) {
+    if let Err(resp) = ensure_write_allowed(&identity) {
         return *resp;
     }
+    audit_service_token(
+        &state.db,
+        &identity,
+        "POST /api/shared-folders",
+        Some(payload.slug.trim()),
+    );
     let slug = payload.slug.trim();
     if !is_valid_share_slug(slug) {
         return (
@@ -957,9 +993,15 @@ async fn grant_shared_folder_acl_handler(
         Ok(id) => id,
         Err(err) => return err.into_http_response(),
     };
-    if let Err(resp) = ensure_not_service_token(&identity) {
+    if let Err(resp) = ensure_write_allowed(&identity) {
         return *resp;
     }
+    audit_service_token(
+        &state.db,
+        &identity,
+        "POST /api/shared-folders/acl",
+        Some(&slug),
+    );
     if !matches!(payload.subject_type.as_str(), "user" | "group")
         || payload.subject_id.trim().is_empty()
     {

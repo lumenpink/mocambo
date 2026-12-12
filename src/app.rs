@@ -1,5 +1,7 @@
 use crate::api::{router as api_router, AppState};
-use crate::auth::{ensure_not_service_token, extract_identity, peer_ip_from_extensions};
+use crate::auth::{
+    audit_service_token, ensure_write_allowed, extract_identity, peer_ip_from_extensions,
+};
 use crate::config::Config;
 use crate::db::Database;
 use crate::pipelines::start_pipeline_worker;
@@ -65,10 +67,18 @@ pub async fn create_app(
                 Ok(id) => id,
                 Err(err) => return err.into_http_response(),
             };
-            // WebDAV está fora do escopo read do token de serviço (#49).
-            if let Err(resp) = ensure_not_service_token(&identity) {
+            // WebDAV fica fora do escopo read (#49); token rw lê e escreve
+            // dentro do escopo da identidade, com ACL aplicada na camada
+            // WebDAV (#51).
+            if let Err(resp) = ensure_write_allowed(&identity) {
                 return *resp;
             }
+            audit_service_token(
+                &db,
+                &identity,
+                &format!("WebDAV {}", req.method()),
+                Some(req.uri().path()),
+            );
 
             let rel_dav = dav_rel_path(req.uri().path());
             if matches!(req.method().as_str(), "DELETE" | "MOVE")

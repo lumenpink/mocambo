@@ -91,6 +91,17 @@ pub fn ensure_not_service_token(identity: &RequestIdentity) -> Result<(), Box<Re
     }
 }
 
+/// Guarda de escrita: token `read` recebe `403`; token `rw` e identidade
+/// comum passam, e as regras de escopo/ACL de cada rota decidem o resto.
+pub fn ensure_write_allowed(identity: &RequestIdentity) -> Result<(), Box<Response>> {
+    match &identity.service_token {
+        Some(token) if !token.scope.can_write() => Err(Box::new(
+            (StatusCode::FORBIDDEN, "Token de serviço é somente leitura").into_response(),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Registra auditoria quando o acesso veio de token de serviço.
 /// Falha de auditoria não derruba a leitura.
 pub fn audit_service_token(
