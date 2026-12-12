@@ -10,6 +10,8 @@ pub struct FuxicoShareRequest {
     pub mocambo_stream_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

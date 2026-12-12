@@ -636,6 +636,68 @@ async fn search_handler(
         .into_response()
 }
 
+/// Interpreta o `ttl` de um share nos mesmos formatos que o Fuxico
+/// aceita (relativo `10m`/`2h`/`7d`/`1w`, horas numéricas, epoch em
+/// segundos/milissegundos) e devolve o `expires_at` absoluto.
+/// `Ok(None)` sem ttl; `Err(())` para ttl presente e inválido.
+/// Regra completa em docs/specs/57-expiracao-revogacao-fuxico.md.
+fn parse_ttl_expires_at(ttl: Option<&str>, now_secs: i64) -> Result<Option<i64>, ()> {
+    let Some(raw) = ttl.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+
+    let lower = raw.to_ascii_lowercase();
+    // Plural opcional do sufixo ("2days", "10mins"), como no Fuxico.
+    let lower = match lower.strip_suffix('s') {
+        Some(core) if core.chars().last().is_some_and(|c| c.is_ascii_alphabetic()) => {
+            core.to_string()
+        }
+        _ => lower,
+    };
+    for (suffix, multiplier) in [
+        ("sec", 1_i64),
+        ("min", 60),
+        ("hr", 3600),
+        ("day", 86_400),
+        ("week", 604_800),
+        ("year", 31_536_000),
+        ("s", 1),
+        ("m", 60),
+        ("h", 3600),
+        ("d", 86_400),
+        ("w", 604_800),
+        ("y", 31_536_000),
+    ] {
+        if let Some(num_part) = lower.strip_suffix(suffix) {
+            let num_part = num_part.trim_end();
+            if let Ok(num) = num_part.parse::<i64>() {
+                if num > 0 {
+                    return Ok(Some(now_secs + num * multiplier));
+                }
+            }
+            // Sufixo reconhecido mas número inválido: não tenta outros
+            // formatos, é ttl inválido.
+            if !num_part.is_empty() && num_part.chars().all(|c| c.is_ascii_digit()) {
+                return Err(());
+            }
+        }
+    }
+
+    if let Ok(num) = lower.parse::<f64>() {
+        if num > 1_000_000_000_000.0 {
+            return Ok(Some((num / 1000.0).round() as i64));
+        }
+        if num > 1_000_000_000.0 {
+            return Ok(Some(num as i64));
+        }
+        if num > 0.0 {
+            return Ok(Some(now_secs + (num * 3600.0).round() as i64));
+        }
+    }
+
+    Err(())
+}
+
 async fn create_share_handler(
     State(state): State<AppState>,
     PeerIp(peer_ip): PeerIp,
@@ -716,6 +778,26 @@ async fn create_share_handler(
     let hash = hex::encode(hasher.finalize());
     let token = format!("moca_tok_{}", &hash[..32]);
 
+    // O Mocambo é a autoridade do prazo: ttl vira expires_at gravado
+    // aqui e enviado ao Fuxico; prevalece a expiração mais cedo.
+    let expires_at = match parse_ttl_expires_at(payload.ttl.as_deref(), now_secs) {
+        Ok(Some(exp)) if exp <= now_secs => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "ttl já vencido" })),
+            )
+                .into_response();
+        }
+        Ok(exp) => exp,
+        Err(()) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "ttl inválido" })),
+            )
+                .into_response();
+        }
+    };
+
     let stream_url = format!(
         "{}/api/internal/stream/{}",
         state.config.mocambo_internal_url.trim_end_matches('/'),
@@ -729,6 +811,7 @@ async fn create_share_handler(
         mocambo_token: token.clone(),
         mocambo_stream_url: stream_url,
         ttl: payload.ttl,
+        expires_at,
     };
 
     let fux_resp = match state.fuxico.create_share(&fux_req).await {
@@ -750,7 +833,7 @@ async fn create_share_handler(
         fuxico_slug: fux_resp.slug.clone(),
         fuxico_url: fux_resp.url.clone(),
         created_at: now_secs,
-        expires_at: None,
+        expires_at,
         status: "active".to_string(),
     };
 
@@ -769,7 +852,8 @@ async fn create_share_handler(
             "storage_path": file.storage_path,
             "fuxico_slug": fux_resp.slug,
             "fuxico_url": fux_resp.url,
-            "created_at": now_secs
+            "created_at": now_secs,
+            "expires_at": expires_at
         })),
     )
         .into_response()
@@ -822,8 +906,9 @@ async fn revoke_share_handler(
         }
     }
 
-    let _ = state.fuxico.revoke_share(&share.fuxico_slug).await;
-
+    // Revogação local primeiro: o Mocambo é a fonte da verdade do
+    // conteúdo e o stream morre mesmo se a borda não confirmar.
+    // O resultado do Fuxico é declarado, nunca ignorado em silêncio.
     if let Err(e) = state.db.revoke_share(&token) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -832,11 +917,18 @@ async fn revoke_share_handler(
             .into_response();
     }
 
+    let fuxico_revoked = state
+        .fuxico
+        .revoke_share(&share.fuxico_slug)
+        .await
+        .unwrap_or(false);
+
     (
         StatusCode::OK,
         Json(json!({
             "success": true,
-            "token": token
+            "token": token,
+            "fuxico_revoked": fuxico_revoked
         })),
     )
         .into_response()
