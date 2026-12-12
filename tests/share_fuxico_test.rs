@@ -8,8 +8,8 @@ use mocambo::config::Config;
 use mocambo::db::Database;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 use std::sync::Arc;
+use std::sync::Mutex;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 
@@ -110,6 +110,7 @@ async fn test_fuxico_share_lifecycle_and_internal_streaming() {
     let mut config = Config::new_for_test(temp.path());
     config.fuxico_base_url = format!("http://{}", mock_addr);
     config.fuxico_api_token = "mestre-token-fuxico".to_string();
+    config.fuxico_validation_token = "validacao-teste".to_string();
     config.mocambo_internal_url = "http://127.0.0.1:8080".to_string();
 
     let db = Database::init(&config.db_path).unwrap();

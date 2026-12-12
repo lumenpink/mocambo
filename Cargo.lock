@@ -903,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "mocambo"
-version = "0.3.0-dev.105+20261206.ec15aa8"
+version = "0.3.0-dev.107+20261206.bb6dd59"
 dependencies = [
  "axum",
  "bytes",

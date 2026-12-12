@@ -8,6 +8,7 @@ pub struct Config {
     pub bind_addr: String,
     pub fuxico_base_url: String,
     pub fuxico_api_token: String,
+    pub fuxico_validation_token: String,
     pub mocambo_internal_url: String,
     pub internal_api_token: String,
     pub trusted_proxy_cidrs: Vec<String>,
@@ -36,6 +37,7 @@ impl Config {
             bind_addr: "127.0.0.1:0".to_string(),
             fuxico_base_url: "https://2lp.in".to_string(),
             fuxico_api_token: String::new(),
+            fuxico_validation_token: String::new(),
             mocambo_internal_url: "http://127.0.0.1:8080".to_string(),
             internal_api_token: "test-internal-token".to_string(),
             trusted_proxy_cidrs: default_trusted_proxy_cidrs(),
@@ -62,6 +64,8 @@ impl Config {
         let fuxico_base_url = std::env::var("MOCAMBO_FUXICO_BASE_URL")
             .unwrap_or_else(|_| "https://2lp.in".to_string());
         let fuxico_api_token = std::env::var("MOCAMBO_FUXICO_API_TOKEN").unwrap_or_default();
+        let fuxico_validation_token =
+            std::env::var("MOCAMBO_FUXICO_VALIDATION_TOKEN").unwrap_or_default();
         let mocambo_internal_url = std::env::var("MOCAMBO_INTERNAL_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
         let internal_api_token = std::env::var("MOCAMBO_INTERNAL_API_TOKEN").unwrap_or_default();
@@ -101,6 +105,7 @@ impl Config {
             bind_addr,
             fuxico_base_url,
             fuxico_api_token,
+            fuxico_validation_token,
             mocambo_internal_url,
             internal_api_token,
             trusted_proxy_cidrs,
@@ -112,6 +117,19 @@ impl Config {
         let _ = std::fs::create_dir_all(cfg.shared_root());
         let _ = cfg.ensure_user_dirs("default");
         cfg
+    }
+
+    /// Token de validação enviado ao Fuxico no cabeçalho
+    /// `X-Mocambo-Validation-Token`. O dedicado
+    /// (`MOCAMBO_FUXICO_VALIDATION_TOKEN`) prevalece; sem ele, o
+    /// fallback de migração é o `MOCAMBO_FUXICO_API_TOKEN` legado.
+    /// Vazio = nenhum cabeçalho (o Fuxico recusa, fail-closed).
+    pub fn fuxico_validation_token_resolved(&self) -> &str {
+        if self.fuxico_validation_token.is_empty() {
+            &self.fuxico_api_token
+        } else {
+            &self.fuxico_validation_token
+        }
     }
 
     pub fn user_dir(&self, user_id: &str) -> PathBuf {

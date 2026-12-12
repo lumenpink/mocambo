@@ -23,6 +23,7 @@ pub async fn create_app(
     let fuxico = Arc::new(crate::fuxico::FuxicoClient::new(
         config.fuxico_base_url.clone(),
         config.fuxico_api_token.clone(),
+        config.fuxico_validation_token_resolved().to_string(),
     ));
 
     let (indexer_tx, indexer_rx) = tokio::sync::mpsc::channel(512);
