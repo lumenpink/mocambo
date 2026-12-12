@@ -15,6 +15,7 @@ services:
       - FUXICO_BASE_URL=${FUXICO_BASE_URL:-https://2lp.in}
       - FUXICO_API_TOKEN=${FUXICO_API_TOKEN:-}
       - MOCAMBO_INTERNAL_URL=${MOCAMBO_INTERNAL_URL:-http://mocambo:8080}
+      - MOCAMBO_FUXICO_VALIDATION_TOKEN=${MOCAMBO_FUXICO_VALIDATION_TOKEN:-}
       - RUST_LOG=info
     volumes:
       - /srv/mocambo/storage:/data/storage
