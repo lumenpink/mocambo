@@ -5,7 +5,7 @@ use axum::routing::{delete as axum_delete, post};
 use axum::{Json, Router};
 use mocambo::app::create_app;
 use mocambo::config::Config;
-use mocambo::db::Database;
+use mocambo::db::{Database, ShareRecord};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -17,6 +17,7 @@ struct MockFuxicoState {
     share_calls: AtomicUsize,
     delete_calls: AtomicUsize,
     validation_headers: Mutex<Vec<Option<String>>>,
+    last_share_body: Mutex<Option<Value>>,
 }
 
 impl MockFuxicoState {
@@ -25,6 +26,7 @@ impl MockFuxicoState {
             share_calls: AtomicUsize::new(0),
             delete_calls: AtomicUsize::new(0),
             validation_headers: Mutex::new(Vec::new()),
+            last_share_body: Mutex::new(None),
         }
     }
 
@@ -402,4 +404,200 @@ fn test_validation_token_fallback_para_fuxico_api_token() {
     // Dedicado prevalece sobre o legado.
     config.fuxico_validation_token = "dedicado".to_string();
     assert_eq!(config.fuxico_validation_token_resolved(), "dedicado");
+}
+
+async fn spawn_mock_fuxico(delete_status: StatusCode) -> (String, Arc<MockFuxicoState>) {
+    let state = Arc::new(MockFuxicoState::new());
+    let share_state = state.clone();
+    let delete_state = state.clone();
+    let router = Router::new()
+        .route(
+            "/api/mocambo/share",
+            post(move |Json(body): Json<Value>| {
+                let state = share_state.clone();
+                async move {
+                    state.share_calls.fetch_add(1, Ordering::SeqCst);
+                    *state.last_share_body.lock().unwrap() = Some(body);
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({
+                            "slug": "slug-expiracao",
+                            "url": "https://2lp.in/slug-expiracao",
+                            "x_token": "fux_delete_token"
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/mocambo/share/{slug}",
+            axum_delete(move |AxumPath(slug): AxumPath<String>| {
+                let state = delete_state.clone();
+                async move {
+                    state.delete_calls.fetch_add(1, Ordering::SeqCst);
+                    (
+                        delete_status,
+                        Json(json!({ "success": delete_status.is_success(), "slug": slug })),
+                    )
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (format!("http://{}", addr), state)
+}
+
+async fn spawn_mocambo_com_arquivo(mock_base_url: &str) -> (String, Database, tempfile::TempDir) {
+    let temp = tempdir().unwrap();
+    let mut config = Config::new_for_test(temp.path());
+    config.fuxico_base_url = mock_base_url.to_string();
+    let db = Database::init(&config.db_path).unwrap();
+
+    let file_path = config
+        .user_dir("default")
+        .join("Drive")
+        .join("relatorio.pdf");
+    tokio::fs::write(&file_path, b"conteudo do relatorio")
+        .await
+        .unwrap();
+    db.record_file(
+        "default",
+        "users/default/Drive/relatorio.pdf",
+        "relatorio.pdf",
+        21,
+        "dummy_sha256",
+        "application/pdf",
+    )
+    .unwrap();
+
+    let app = create_app(config, db.clone()).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{}", addr), db, temp)
+}
+
+fn agora_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+#[tokio::test]
+async fn test_ttl_vira_expires_at_gravado_enviado_e_devolvido() {
+    let (mock_url, mock_state) = spawn_mock_fuxico(StatusCode::OK).await;
+    let (base_url, db, _temp) = spawn_mocambo_com_arquivo(&mock_url).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let antes = agora_unix();
+    let res = client
+        .post(format!("{}/api/shares", base_url))
+        .json(&json!({ "storage_path": "Drive/relatorio.pdf", "ttl": "24h" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::CREATED);
+    let data: Value = res.json().await.unwrap();
+
+    let expires_at = data["expires_at"].as_i64().expect("expires_at na resposta");
+    assert!(expires_at >= antes + 86_390 && expires_at <= agora_unix() + 86_410);
+
+    let body = mock_state.last_share_body.lock().unwrap().clone().unwrap();
+    assert_eq!(body["expires_at"].as_i64(), Some(expires_at));
+
+    let token = data["token"].as_str().unwrap();
+    let share = db.get_share_by_token(token).unwrap().unwrap();
+    assert_eq!(share.expires_at, Some(expires_at));
+}
+
+#[tokio::test]
+async fn test_ttl_invalido_recusa_sem_chamar_o_fuxico() {
+    let (mock_url, mock_state) = spawn_mock_fuxico(StatusCode::OK).await;
+    let (base_url, _db, _temp) = spawn_mocambo_com_arquivo(&mock_url).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let res = client
+        .post(format!("{}/api/shares", base_url))
+        .json(&json!({ "storage_path": "Drive/relatorio.pdf", "ttl": "banana" }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(mock_state.share_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_revogar_com_fuxico_falhando_mantem_revogacao_local() {
+    let (mock_url, _mock_state) = spawn_mock_fuxico(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let (base_url, db, _temp) = spawn_mocambo_com_arquivo(&mock_url).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let res = client
+        .post(format!("{}/api/shares", base_url))
+        .json(&json!({ "storage_path": "Drive/relatorio.pdf" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::CREATED);
+    let data: Value = res.json().await.unwrap();
+    let token = data["token"].as_str().unwrap().to_string();
+
+    let del_res = client
+        .delete(format!("{}/api/shares/{}", base_url, token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), reqwest::StatusCode::OK);
+    let del_data: Value = del_res.json().await.unwrap();
+    assert_eq!(del_data["fuxico_revoked"], false);
+
+    let share = db.get_share_by_token(&token).unwrap().unwrap();
+    assert_eq!(share.status, "revoked");
+
+    let stream_res = client
+        .get(format!("{}/api/internal/stream/{}", base_url, token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_res.status(), reqwest::StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn test_stream_de_share_expirado_responde_410() {
+    let (mock_url, _mock_state) = spawn_mock_fuxico(StatusCode::OK).await;
+    let (base_url, db, _temp) = spawn_mocambo_com_arquivo(&mock_url).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    db.create_share(&ShareRecord {
+        id: "share_expirado".to_string(),
+        token: "moca_tok_expirado".to_string(),
+        user_id: "default".to_string(),
+        storage_path: "users/default/Drive/relatorio.pdf".to_string(),
+        fuxico_slug: "slug-expirado".to_string(),
+        fuxico_url: "https://2lp.in/slug-expirado".to_string(),
+        created_at: agora_unix() - 7200,
+        expires_at: Some(agora_unix() - 3600),
+        status: "active".to_string(),
+    })
+    .unwrap();
+
+    let stream_res = client
+        .get(format!(
+            "{}/api/internal/stream/moca_tok_expirado",
+            base_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_res.status(), reqwest::StatusCode::GONE);
+
+    let share = db.get_share_by_token("moca_tok_expirado").unwrap().unwrap();
+    assert_eq!(share.status, "revoked");
 }
